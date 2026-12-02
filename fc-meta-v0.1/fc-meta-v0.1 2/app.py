@@ -42,7 +42,7 @@ def api(path,params=None):
     d=day()
     with engine.begin() as c:
         n=c.execute(select(quota.c.calls).where(quota.c.day==d)).scalar() or 0
-        if n>=config_int('DAILY_API_LIMIT',900,1,1000): raise RuntimeError('일일 API 호출 한도 도달')
+        if n>=config_int('DAILY_API_LIMIT',900,1,50000): raise RuntimeError('일일 API 호출 한도 도달')
         upsert(c,quota,quota.c.day==d,{'day':d,'calls':n+1})
     time.sleep(.27)
     try: r=requests.get(BASE+path,params=params,headers={'x-nxopen-api-key':key},timeout=(5,20))
@@ -51,12 +51,39 @@ def api(path,params=None):
     try: return r.json()
     except ValueError: raise RuntimeError('API JSON 응답 해석 실패') from None
 
+def season_values(rows):
+    if not isinstance(rows,list): raise ValueError('클래스 메타데이터 목록 형식 오류')
+    values=[]
+    for x in rows:
+        ident=x.get('classId',x.get('seasonId',x.get('id')))
+        name=x.get('className') or x.get('name') or x.get('seasonName')
+        if ident is None or not isinstance(name,str) or not name.strip(): raise ValueError('클래스 ID/이름 필드 확인 필요')
+        img=x.get('classImg') or x.get('seasonImg') or x.get('classImage') or x.get('image') or x.get('imageUrl')
+        values.append(dict(kind='season',id=int(ident),name=name,image=img if isinstance(img,str) else None,fetched_at=now()))
+    if not values or len({v['id'] for v in values})!=len(values): raise ValueError('빈 목록 또는 중복 클래스 ID')
+    return values
+
 def sync_meta():
-    for kind,file,idkey,namekey,imgkey in [('player','spid','id','name',None),('season','seasonid','seasonId','className','seasonImg'),('position','spposition','spposition','desc',None)]:
+    for kind,file,idkey,namekey in [('player','spid','id','name'),('position','spposition','spposition','desc'),('season','class',None,None)]:
         with engine.connect() as c: last=c.execute(select(func.max(meta.c.fetched_at)).where(meta.c.kind==kind)).scalar()
         if last and last>now()-86400: continue
-        rows=api('/static/fconline/meta/'+file+'.json')
-        values=[dict(kind=kind,id=int(x[idkey]),name=x[namekey],image=x.get(imgkey) if imgkey else None,fetched_at=now()) for x in rows]
+        if kind=='season':
+            try:
+                values=season_values(api('/static/fconline/meta/class.json'))
+                source='class.json'
+            except (RuntimeError,ValueError,TypeError,KeyError,AttributeError) as e:
+                if any(k in str(e) for k in ('HTTP 401','HTTP 403','HTTP 429','일일 API 호출 한도','미설정')): raise
+                try:
+                    values=season_values(api('/static/fconline/meta/seasonid.json'))
+                    source='seasonid.json (이전 규격)'
+                except (RuntimeError,ValueError,TypeError,KeyError,AttributeError) as fallback:
+                    if any(k in str(fallback) for k in ('HTTP 401','HTTP 403','HTTP 429','일일 API 호출 한도','미설정')): raise
+                    put_state('season_warning','클래스 정보 갱신 실패: 기존 정보 유지, 없으면 미확인 표시')
+                    continue
+            put_state('season_warning',''); put_state('season_source',source)
+        else:
+            rows=api('/static/fconline/meta/'+file+'.json')
+            values=[dict(kind=kind,id=int(x[idkey]),name=x[namekey],image=None,fetched_at=now()) for x in rows]
         if not values: raise RuntimeError('빈 메타데이터 응답')
         with engine.begin() as c:
             c.execute(delete(meta).where(meta.c.kind==kind)); c.execute(insert(meta),values)
@@ -105,13 +132,17 @@ def collect_one(row):
         return
     raise RuntimeError('최근 정상 종료 경기에서 선발 11명 확인 실패')
 
-def run_batch(n):
+def run_batch(n, force=False):
     if not lock.acquire(blocking=False): return {'busy':True}
     ok=bad=0; fatal=None
     progress.update(total=0,processed=0,success=0,failed=0)
     try:
-        put_state('last_start',now()); purge(); sync_meta()
-        with engine.connect() as c: rows=c.execute(select(seeds).where(seeds.c.checked_at<now()-3600).order_by(seeds.c.checked_at,seeds.c.rank).limit(n)).mappings().all()
+        put_state('last_start',now()); purge()
+        query=select(seeds)
+        if not force: query=query.where(seeds.c.checked_at<now()-3600)
+        with engine.connect() as c: rows=c.execute(query.order_by(seeds.c.checked_at,seeds.c.rank).limit(n)).mappings().all()
+        if not rows: fatal='수집 대상 없음: 등록 목록 또는 1시간 재수집 제한 확인'
+        else: sync_meta()
         progress['total']=len(rows)
         for row in rows:
             err=None
@@ -155,6 +186,7 @@ class SeedInput(BaseModel):
     csv_text:str=Field(min_length=1,max_length=2000000)
 class Batch(BaseModel):
     limit:int=Field(default=5,ge=1,le=100)
+    force:bool=False
 
 def parse_csv(text):
     text=text.lstrip('\ufeff').strip()
@@ -232,7 +264,7 @@ async def import_archive(request:Request,authorization:str|None=Header(None)):
 def collect(body:Batch,authorization:str|None=Header(None)):
     auth(authorization)
     if lock.locked(): raise HTTPException(409,'이미 수집 중')
-    threading.Thread(target=run_batch,args=(body.limit,),daemon=True).start()
+    threading.Thread(target=run_batch,args=(body.limit,body.force),daemon=True).start()
     return {'accepted':True,'message':'서버 수집 작업 요청됨. 상태 화면에서 확인하세요.'}
 @app.get('/api/admin/errors')
 def errors(authorization:str|None=Header(None)):
@@ -243,8 +275,12 @@ def status():
     with engine.connect() as c:
         s=dict(c.execute(select(state.c.key,state.c.value)).all()); n=c.execute(select(func.count()).select_from(seeds)).scalar(); q=c.execute(select(quota.c.calls).where(quota.c.day==day())).scalar() or 0
         fresh=c.execute(select(func.count()).select_from(lineups).where(lineups.c.match_at>=now()-7*86400)).scalar(); last=c.execute(select(func.max(lineups.c.fetched_at))).scalar()
-        teams=c.execute(select(seeds.c.team).where(seeds.c.team.is_not(None),seeds.c.snapshot_at>=now()-86400).distinct().order_by(seeds.c.team)).scalars().all()
-    return dict(registered=n,valid_lineups=fresh,api_calls=q,api_limit=config_int('DAILY_API_LIMIT',900,1,1000),configured=bool(os.getenv('NEXON_API_KEY')),running=lock.locked(),last_collected=iso(last),last_message=s.get('last_message'),teams=teams,automatic=os.getenv('AUTO_COLLECT','0')=='1',progress=dict(progress),version='0.2')
+        teams=c.execute(select(seeds.c.team).where(seeds.c.team.is_not(None),seeds.c.snapshot_at>=now()-7*86400).distinct().order_by(seeds.c.team)).scalars().all()
+        formations=c.execute(select(seeds.c.formation).where(seeds.c.formation.is_not(None),seeds.c.snapshot_at>=now()-7*86400).distinct().order_by(seeds.c.formation)).scalars().all()
+        latest_snapshot=c.execute(select(func.max(seeds.c.snapshot_at)).where(seeds.c.rank.is_not(None))).scalar()
+        fresh_ranked=c.execute(select(func.count()).select_from(seeds).where(seeds.c.rank.is_not(None),seeds.c.snapshot_at>=now()-86400)).scalar()
+        fresh_ranked_lineups=c.execute(select(func.count()).select_from(lineups.join(seeds,lineups.c.nickname==seeds.c.nickname)).where(seeds.c.rank.is_not(None),seeds.c.snapshot_at>=now()-86400,lineups.c.match_at>=now()-7*86400,lineups.c.fetched_at>=now()-29*86400)).scalar()
+    return dict(registered=n,valid_lineups=fresh,api_calls=q,api_limit=config_int('DAILY_API_LIMIT',900,1,50000),configured=bool(os.getenv('NEXON_API_KEY')),running=lock.locked(),last_collected=iso(last),last_message=s.get('last_message'),last_attempt=iso(int(s.get('last_start') or 0)),last_finish=iso(int(s.get('last_finish') or 0)),teams=teams,automatic=os.getenv('AUTO_COLLECT','0')=='1',progress=dict(progress),version='0.4',formations=formations,latest_snapshot=iso(latest_snapshot),fresh_ranked=fresh_ranked,fresh_ranked_lineups=fresh_ranked_lineups,season_warning=s.get('season_warning'),season_source=s.get('season_source'))
 
 GROUPS={'ST':{'LS','ST','RS'},'CF':{'LF','CF','RF'},'CAM':{'LAM','CAM','RAM'},'CM':{'LCM','CM','RCM'},'CDM':{'LDM','CDM','RDM'},'LM':{'LM','LW'},'RM':{'RM','RW'},'CB':{'LCB','CB','RCB','SW'},'LB':{'LB','LWB'},'RB':{'RB','RWB'},'GK':{'GK'}}
 def aggregate(rows,positions,selected,by_grade):
@@ -255,11 +291,13 @@ def aggregate(rows,positions,selected,by_grade):
         total+=1; counts[(r['spid'],r['grade'] if by_grade else None)]+=1
     return counts,total
 @app.get('/api/rankings')
-def rankings(team:str='',min_bp:int=0,max_bp:int=0,position:str='ST',by_grade:bool=False,max_rank:int=10000):
-    if min_bp<0 or max_bp<0 or (max_bp and min_bp>=max_bp) or not 1<=max_rank<=10000 or position not in {*GROUPS,'ALL'}: raise HTTPException(400,'필터 오류')
+def rankings(team:str='',min_bp:int=0,max_bp:int=0,position:str='ST',by_grade:bool=False,max_rank:int=10000,formation:str='',snapshot_days:int=1,ranked_only:bool=False):
+    if min_bp<0 or max_bp<0 or (max_bp and min_bp>=max_bp) or not 1<=max_rank<=10000 or position not in {*GROUPS,'ALL'} or snapshot_days not in (1,7): raise HTTPException(400,'필터 오류')
     j=players.join(lineups,players.c.nickname==lineups.c.nickname).join(seeds,seeds.c.nickname==players.c.nickname)
     q=select(players.c.nickname,players.c.spid,players.c.grade,players.c.pos).select_from(j).where(lineups.c.match_at>=now()-7*86400,lineups.c.fetched_at>=now()-29*86400,seeds.c.snapshot_at>=now()-29*86400)
-    if team or min_bp or max_bp or max_rank<10000: q=q.where(seeds.c.snapshot_at>=now()-86400)
+    if team or min_bp or max_bp or max_rank<10000 or formation or ranked_only: q=q.where(seeds.c.snapshot_at>=now()-snapshot_days*86400)
+    if ranked_only: q=q.where(seeds.c.rank.is_not(None))
+    if formation: q=q.where(seeds.c.formation==formation)
     if team: q=q.where(seeds.c.team==team)
     if min_bp: q=q.where(seeds.c.value_bp>=min_bp)
     if max_bp: q=q.where(seeds.c.value_bp<max_bp)
@@ -270,5 +308,5 @@ def rankings(team:str='',min_bp:int=0,max_bp:int=0,position:str='ST',by_grade:bo
     counts,total=aggregate(rows,positions,position,by_grade); out=[]
     for (spid,grade),n in counts.most_common(100):
         season=seasons.get(spid//1000000,{})
-        out.append(dict(spid=spid,name=names.get(spid,f'SPID {spid}'),season=season.get('name','미확인'),season_image=season.get('image'),grade=grade,count=n,pick_rate=round(n/total*100,2)))
+        out.append(dict(spid=spid,name=names.get(spid,f'SPID {spid}'),season=season.get('name','미확인'),season_image=season.get('image'),player_image=f'{BASE}/live/externalAssets/common/playersAction/p{spid}.png',player_image_fallback=f'{BASE}/live/externalAssets/common/players/p{spid}.png',grade=grade,count=n,pick_rate=round(n/total*100,2)))
     return dict(squads=len({r['nickname'] for r in rows}),slots=total,rows=out,warning='표본 30스쿼드 미만: 참고용' if len({r['nickname'] for r in rows})<30 else None)
