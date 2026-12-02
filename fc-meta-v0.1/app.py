@@ -42,7 +42,7 @@ def api(path,params=None):
     d=day()
     with engine.begin() as c:
         n=c.execute(select(quota.c.calls).where(quota.c.day==d)).scalar() or 0
-        if n>=config_int('DAILY_API_LIMIT',900,1,1000): raise RuntimeError('일일 API 호출 한도 도달')
+        if n>=config_int('DAILY_API_LIMIT',900,1,50000): raise RuntimeError('일일 API 호출 한도 도달')
         upsert(c,quota,quota.c.day==d,{'day':d,'calls':n+1})
     time.sleep(.27)
     try: r=requests.get(BASE+path,params=params,headers={'x-nxopen-api-key':key},timeout=(5,20))
@@ -244,7 +244,7 @@ def status():
         s=dict(c.execute(select(state.c.key,state.c.value)).all()); n=c.execute(select(func.count()).select_from(seeds)).scalar(); q=c.execute(select(quota.c.calls).where(quota.c.day==day())).scalar() or 0
         fresh=c.execute(select(func.count()).select_from(lineups).where(lineups.c.match_at>=now()-7*86400)).scalar(); last=c.execute(select(func.max(lineups.c.fetched_at))).scalar()
         teams=c.execute(select(seeds.c.team).where(seeds.c.team.is_not(None),seeds.c.snapshot_at>=now()-86400).distinct().order_by(seeds.c.team)).scalars().all()
-    return dict(registered=n,valid_lineups=fresh,api_calls=q,api_limit=config_int('DAILY_API_LIMIT',900,1,1000),configured=bool(os.getenv('NEXON_API_KEY')),running=lock.locked(),last_collected=iso(last),last_message=s.get('last_message'),teams=teams,automatic=os.getenv('AUTO_COLLECT','0')=='1',progress=dict(progress),version='0.2')
+    return dict(registered=n,valid_lineups=fresh,api_calls=q,api_limit=config_int('DAILY_API_LIMIT',900,1,50000),configured=bool(os.getenv('NEXON_API_KEY')),running=lock.locked(),last_collected=iso(last),last_message=s.get('last_message'),teams=teams,automatic=os.getenv('AUTO_COLLECT','0')=='1',progress=dict(progress),version='0.2')
 
 GROUPS={'ST':{'LS','ST','RS'},'CF':{'LF','CF','RF'},'CAM':{'LAM','CAM','RAM'},'CM':{'LCM','CM','RCM'},'CDM':{'LDM','CDM','RDM'},'LM':{'LM','LW'},'RM':{'RM','RW'},'CB':{'LCB','CB','RCB','SW'},'LB':{'LB','LWB'},'RB':{'RB','RWB'},'GK':{'GK'}}
 def aggregate(rows,positions,selected,by_grade):
