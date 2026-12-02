@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import create_engine, MetaData, Table, Column, String, Integer, BigInteger, Text, select, delete, update, insert, func
 
 BASE='https://open.api.nexon.com'
+IMAGE_BASE='https://fco.dn.nexoncdn.co.kr'
 ROOT=Path(__file__).parent
 DB=os.getenv('DATABASE_URL','sqlite:///fcmeta.db')
 if DB.startswith('postgres://'): DB=DB.replace('postgres://','postgresql+psycopg://',1)
@@ -173,7 +174,7 @@ async def lifespan(app):
 app=FastAPI(title='FC META',lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
 app.mount('/static',StaticFiles(directory=ROOT/'static'),name='static')
 @app.get('/')
-def home(): return FileResponse(ROOT/'static'/'index.html')
+def home(): return FileResponse(ROOT/'static'/'index.html',headers={'Cache-Control':'no-cache'})
 @app.get('/health')
 def health(): return {'ok':True}
 
@@ -280,7 +281,13 @@ def status():
         latest_snapshot=c.execute(select(func.max(seeds.c.snapshot_at)).where(seeds.c.rank.is_not(None))).scalar()
         fresh_ranked=c.execute(select(func.count()).select_from(seeds).where(seeds.c.rank.is_not(None),seeds.c.snapshot_at>=now()-86400)).scalar()
         fresh_ranked_lineups=c.execute(select(func.count()).select_from(lineups.join(seeds,lineups.c.nickname==seeds.c.nickname)).where(seeds.c.rank.is_not(None),seeds.c.snapshot_at>=now()-86400,lineups.c.match_at>=now()-7*86400,lineups.c.fetched_at>=now()-29*86400)).scalar()
-    return dict(registered=n,valid_lineups=fresh,api_calls=q,api_limit=config_int('DAILY_API_LIMIT',900,1,50000),configured=bool(os.getenv('NEXON_API_KEY')),running=lock.locked(),last_collected=iso(last),last_message=s.get('last_message'),last_attempt=iso(int(s.get('last_start') or 0)),last_finish=iso(int(s.get('last_finish') or 0)),teams=teams,automatic=os.getenv('AUTO_COLLECT','0')=='1',progress=dict(progress),version='0.4',formations=formations,latest_snapshot=iso(latest_snapshot),fresh_ranked=fresh_ranked,fresh_ranked_lineups=fresh_ranked_lineups,season_warning=s.get('season_warning'),season_source=s.get('season_source'))
+        coverage=[]
+        for cap in (100,500,1000,10000):
+            recent=(seeds.c.rank<=cap,seeds.c.snapshot_at>=now()-86400)
+            registered_ranks=c.execute(select(func.count(func.distinct(seeds.c.rank))).where(*recent)).scalar()
+            valid_ranks=c.execute(select(func.count(func.distinct(seeds.c.rank))).select_from(seeds.join(lineups,seeds.c.nickname==lineups.c.nickname)).where(*recent,lineups.c.match_at>=now()-7*86400,lineups.c.fetched_at>=now()-29*86400)).scalar()
+            coverage.append(dict(target=cap,registered=registered_ranks,valid=valid_ranks))
+    return dict(registered=n,valid_lineups=fresh,api_calls=q,api_limit=config_int('DAILY_API_LIMIT',900,1,50000),configured=bool(os.getenv('NEXON_API_KEY')),running=lock.locked(),last_collected=iso(last),last_message=s.get('last_message'),last_attempt=iso(int(s.get('last_start') or 0)),last_finish=iso(int(s.get('last_finish') or 0)),teams=teams,automatic=os.getenv('AUTO_COLLECT','0')=='1',progress=dict(progress),version='0.5',formations=formations,latest_snapshot=iso(latest_snapshot),fresh_ranked=fresh_ranked,fresh_ranked_lineups=fresh_ranked_lineups,season_warning=s.get('season_warning'),season_source=s.get('season_source'),coverage=coverage)
 
 GROUPS={'ST':{'LS','ST','RS'},'CF':{'LF','CF','RF'},'CAM':{'LAM','CAM','RAM'},'CM':{'LCM','CM','RCM'},'CDM':{'LDM','CDM','RDM'},'LM':{'LM','LW'},'RM':{'RM','RW'},'CB':{'LCB','CB','RCB','SW'},'LB':{'LB','LWB'},'RB':{'RB','RWB'},'GK':{'GK'}}
 def aggregate(rows,positions,selected,by_grade):
@@ -306,7 +313,14 @@ def rankings(team:str='',min_bp:int=0,max_bp:int=0,position:str='ST',by_grade:bo
         rows=c.execute(q).mappings().all(); md=c.execute(select(meta).where(meta.c.fetched_at>=now()-29*86400)).mappings().all()
     names={r['id']:r['name'] for r in md if r['kind']=='player'}; seasons={r['id']:r for r in md if r['kind']=='season'}; positions={r['id']:r['name'] for r in md if r['kind']=='position'}
     counts,total=aggregate(rows,positions,position,by_grade); out=[]
-    for (spid,grade),n in counts.most_common(100):
+    grade_counts={}
+    for r in rows:
+        if position!='ALL' and positions.get(r['pos']) not in GROUPS[position]: continue
+        grade_counts.setdefault(r['spid'],Counter())[r['grade']]+=1
+    last_count=None; rank=0
+    for i,((spid,grade),n) in enumerate(sorted(counts.items(),key=lambda item:(-item[1],item[0][0],item[0][1] or 0))[:100],1):
+        if n!=last_count: rank=i; last_count=n
         season=seasons.get(spid//1000000,{})
-        out.append(dict(spid=spid,name=names.get(spid,f'SPID {spid}'),season=season.get('name','미확인'),season_image=season.get('image'),player_image=f'{BASE}/live/externalAssets/common/playersAction/p{spid}.png',player_image_fallback=f'{BASE}/live/externalAssets/common/players/p{spid}.png',grade=grade,count=n,pick_rate=round(n/total*100,2)))
+        gc=grade_counts[spid]; highest=max(gc.values()); modes=sorted(g for g,v in gc.items() if v==highest)
+        out.append(dict(rank=rank,spid=spid,name=names.get(spid,f'SPID {spid}'),season=season.get('name','미확인'),season_image=season.get('image'),player_image=f'{IMAGE_BASE}/live/externalAssets/common/playersAction/p{spid}.png',player_image_fallback=f'{IMAGE_BASE}/live/externalAssets/common/players/p{spid%1000000}.png',grade=grade,modal_grades=modes,grade_distribution=[dict(grade=g,count=v) for g,v in sorted(gc.items())],count=n,pick_rate=round(n/total*100,2)))
     return dict(squads=len({r['nickname'] for r in rows}),slots=total,rows=out,warning='표본 30스쿼드 미만: 참고용' if len({r['nickname'] for r in rows})<30 else None)
