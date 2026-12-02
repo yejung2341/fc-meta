@@ -105,13 +105,17 @@ def collect_one(row):
         return
     raise RuntimeError('최근 정상 종료 경기에서 선발 11명 확인 실패')
 
-def run_batch(n):
+def run_batch(n, force=False):
     if not lock.acquire(blocking=False): return {'busy':True}
     ok=bad=0; fatal=None
     progress.update(total=0,processed=0,success=0,failed=0)
     try:
-        put_state('last_start',now()); purge(); sync_meta()
-        with engine.connect() as c: rows=c.execute(select(seeds).where(seeds.c.checked_at<now()-3600).order_by(seeds.c.checked_at,seeds.c.rank).limit(n)).mappings().all()
+        put_state('last_start',now()); purge()
+        query=select(seeds)
+        if not force: query=query.where(seeds.c.checked_at<now()-3600)
+        with engine.connect() as c: rows=c.execute(query.order_by(seeds.c.checked_at,seeds.c.rank).limit(n)).mappings().all()
+        if not rows: fatal='수집 대상 없음: 등록 목록 또는 1시간 재수집 제한 확인'
+        else: sync_meta()
         progress['total']=len(rows)
         for row in rows:
             err=None
@@ -155,6 +159,7 @@ class SeedInput(BaseModel):
     csv_text:str=Field(min_length=1,max_length=2000000)
 class Batch(BaseModel):
     limit:int=Field(default=5,ge=1,le=100)
+    force:bool=False
 
 def parse_csv(text):
     text=text.lstrip('\ufeff').strip()
@@ -232,7 +237,7 @@ async def import_archive(request:Request,authorization:str|None=Header(None)):
 def collect(body:Batch,authorization:str|None=Header(None)):
     auth(authorization)
     if lock.locked(): raise HTTPException(409,'이미 수집 중')
-    threading.Thread(target=run_batch,args=(body.limit,),daemon=True).start()
+    threading.Thread(target=run_batch,args=(body.limit,body.force),daemon=True).start()
     return {'accepted':True,'message':'서버 수집 작업 요청됨. 상태 화면에서 확인하세요.'}
 @app.get('/api/admin/errors')
 def errors(authorization:str|None=Header(None)):
@@ -244,7 +249,7 @@ def status():
         s=dict(c.execute(select(state.c.key,state.c.value)).all()); n=c.execute(select(func.count()).select_from(seeds)).scalar(); q=c.execute(select(quota.c.calls).where(quota.c.day==day())).scalar() or 0
         fresh=c.execute(select(func.count()).select_from(lineups).where(lineups.c.match_at>=now()-7*86400)).scalar(); last=c.execute(select(func.max(lineups.c.fetched_at))).scalar()
         teams=c.execute(select(seeds.c.team).where(seeds.c.team.is_not(None),seeds.c.snapshot_at>=now()-86400).distinct().order_by(seeds.c.team)).scalars().all()
-    return dict(registered=n,valid_lineups=fresh,api_calls=q,api_limit=config_int('DAILY_API_LIMIT',900,1,50000),configured=bool(os.getenv('NEXON_API_KEY')),running=lock.locked(),last_collected=iso(last),last_message=s.get('last_message'),teams=teams,automatic=os.getenv('AUTO_COLLECT','0')=='1',progress=dict(progress),version='0.2')
+    return dict(registered=n,valid_lineups=fresh,api_calls=q,api_limit=config_int('DAILY_API_LIMIT',900,1,50000),configured=bool(os.getenv('NEXON_API_KEY')),running=lock.locked(),last_collected=iso(last),last_message=s.get('last_message'),last_attempt=iso(int(s.get('last_start') or 0)),last_finish=iso(int(s.get('last_finish') or 0)),teams=teams,automatic=os.getenv('AUTO_COLLECT','0')=='1',progress=dict(progress),version='0.3')
 
 GROUPS={'ST':{'LS','ST','RS'},'CF':{'LF','CF','RF'},'CAM':{'LAM','CAM','RAM'},'CM':{'LCM','CM','RCM'},'CDM':{'LDM','CDM','RDM'},'LM':{'LM','LW'},'RM':{'RM','RW'},'CB':{'LCB','CB','RCB','SW'},'LB':{'LB','LWB'},'RB':{'RB','RWB'},'GK':{'GK'}}
 def aggregate(rows,positions,selected,by_grade):
