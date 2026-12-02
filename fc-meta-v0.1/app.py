@@ -10,7 +10,7 @@ from fastapi import FastAPI, HTTPException, Header, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from sqlalchemy import create_engine, MetaData, Table, Column, String, Integer, BigInteger, Text, select, delete, update, insert, func
+from sqlalchemy import create_engine, MetaData, Table, Column, String, Integer, BigInteger, Text, select, delete, update, insert, func, or_, and_
 
 BASE='https://open.api.nexon.com'
 IMAGE_BASE='https://fco.dn.nexoncdn.co.kr'
@@ -48,7 +48,13 @@ def api(path,params=None):
     time.sleep(.27)
     try: r=requests.get(BASE+path,params=params,headers={'x-nxopen-api-key':key},timeout=(5,20))
     except requests.RequestException as e: raise RuntimeError('넥슨 API 연결 실패: '+type(e).__name__) from None
-    if not r.ok: raise RuntimeError(f'넥슨 API HTTP {r.status_code}')
+    if not r.ok:
+        code=''
+        try:
+            raw=r.json().get('error',{}).get('name','')
+            if re.fullmatch(r'[A-Za-z0-9_]{1,60}',str(raw)): code=' / '+str(raw)
+        except (ValueError,AttributeError,TypeError): pass
+        raise RuntimeError(f'넥슨 API HTTP {r.status_code} ({path}){code}')
     try: return r.json()
     except ValueError: raise RuntimeError('API JSON 응답 해석 실패') from None
 
@@ -117,21 +123,37 @@ def purge():
         c.execute(delete(meta).where(meta.c.fetched_at<cutoff)); c.execute(delete(quota).where(quota.c.day<(datetime.now(timezone.utc)-timedelta(days=29)).date().isoformat()))
 
 def collect_one(row):
-    name=row['nickname']
+    name=row['nickname']; cutoff=now()-7*86400
     ouid=api('/fconline/v1/id',{'nickname':name})['ouid']
-    ids=api('/fconline/v1/user/match',{'ouid':ouid,'matchtype':50,'offset':0,'limit':5})
+    limit=config_int('MATCH_LOOKBACK',20,5,20)
+    ids=api('/fconline/v1/user/match',{'ouid':ouid,'matchtype':50,'offset':0,'limit':limit})
     if not isinstance(ids,list): raise RuntimeError('매치 목록 형식 불일치')
-    for mid in ids:
+    if not ids: raise RuntimeError('공식경기 목록 없음')
+    recent=invalid=old=0; seen=set()
+    for mid in ids[:limit]:
+        if mid in seen: continue
+        seen.add(mid)
         detail=api('/fconline/v1/match-detail',{'matchid':mid})
+        try: mt=parse_date(detail['matchDate'])
+        except (ValueError,KeyError,TypeError,OverflowError): invalid+=1; continue
+        if mt<cutoff: old+=1; continue
+        recent+=1
         try: roster,result,mt=extract(detail,ouid)
-        except (ValueError,KeyError,TypeError): continue
-        if mt<now()-7*86400: raise RuntimeError('최근 7일 정상 경기 없음')
+        except (ValueError,KeyError,TypeError,OverflowError): invalid+=1; continue
         with engine.begin() as c:
             c.execute(delete(players).where(players.c.nickname==name))
             c.execute(insert(players),[dict(nickname=name,slot=i,spid=p[0],grade=p[1],pos=p[2]) for i,p in enumerate(roster)])
             upsert(c,lineups,lineups.c.nickname==name,dict(nickname=name,match_id=str(mid),match_at=mt,fetched_at=now(),result=result))
         return
-    raise RuntimeError('최근 정상 종료 경기에서 선발 11명 확인 실패')
+    if old and not recent and not invalid: raise RuntimeError('조회 경기 모두 7일 초과')
+    raise RuntimeError(f'조회 {len(seen)}경기 내 유효 선발 미확보 (최근 {recent}, 제외 {invalid}, 기간초과 {old})')
+
+def error_kind(err):
+    if not err: return 'ok'
+    if 'HTTP 400' in err or 'HTTP 404' in err: return 'request'
+    if any(x in err for x in ('정상 경기 없음','공식경기 목록 없음','7일 초과','유효 선발 미확보','선발 11명 확인 실패')): return 'no_valid_match'
+    if any(x in err for x in ('HTTP 401','HTTP 403','HTTP 429','일일 API 호출 한도','미설정')): return 'api_limit_auth'
+    return 'other'
 
 def run_batch(n, force=False):
     if not lock.acquire(blocking=False): return {'busy':True}
@@ -140,9 +162,11 @@ def run_batch(n, force=False):
     try:
         put_state('last_start',now()); purge()
         query=select(seeds)
-        if not force: query=query.where(seeds.c.checked_at<now()-3600)
+        if not force:
+            slow=or_(*[seeds.c.error.contains(x) for x in ('HTTP 400','HTTP 404','공식경기 목록 없음','7일 초과','유효 선발 미확보','정상 경기 없음','선발 11명 확인 실패')])
+            query=query.where(or_(and_(slow,seeds.c.checked_at<now()-6*3600),and_(or_(seeds.c.error.is_(None),~slow),seeds.c.checked_at<now()-3600)))
         with engine.connect() as c: rows=c.execute(query.order_by(seeds.c.checked_at,seeds.c.rank).limit(n)).mappings().all()
-        if not rows: fatal='수집 대상 없음: 등록 목록 또는 1시간 재수집 제한 확인'
+        if not rows: fatal='수집 대상 없음: 등록 목록 또는 재수집 제한(일반 1시간, 일부 실패 6시간) 확인'
         else: sync_meta()
         progress['total']=len(rows)
         for row in rows:
@@ -230,7 +254,11 @@ def import_seed(body:SeedInput,authorization:str|None=Header(None)):
 def parse_archive(data):
     try:
         main=plistlib.loads(data)['WebMainResource']; url=urlparse(main['WebResourceURL']); html=main['WebResourceData']
-    except Exception: raise ValueError('Safari webarchive 파일을 읽을 수 없음') from None
+    except Exception:
+        # Chrome saved pages include a source URL in the saved-from comment.
+        source=re.search(rb'<!--\s*saved from url=\(\d+\)(https?://[^\s]+)\s*-->',data[:8192],re.I)
+        if not source: raise ValueError('Safari webarchive 또는 Chrome 저장 HTML 원본 필요') from None
+        url=urlparse(source.group(1).decode('ascii')); html=data
     if url.scheme!='https' or url.hostname!='fconline.nexon.com' or url.path.rstrip('/')!='/datacenter/rank' or parse_qs(url.query).get('rt')!=['1vs1']:
         raise ValueError('FC온라인 공식 1vs1 랭킹 페이지 파일만 등록 가능')
     soup=BeautifulSoup(html,'html.parser')
@@ -270,7 +298,7 @@ def collect(body:Batch,authorization:str|None=Header(None)):
 @app.get('/api/admin/errors')
 def errors(authorization:str|None=Header(None)):
     auth(authorization)
-    with engine.connect() as c: return [dict(r) for r in c.execute(select(seeds.c.nickname,seeds.c.error).where(seeds.c.error.is_not(None)).limit(100)).mappings()]
+    with engine.connect() as c: return [dict(r,category=error_kind(r['error'])) for r in c.execute(select(seeds.c.nickname,seeds.c.error).where(seeds.c.error.is_not(None)).order_by(seeds.c.rank).limit(100)).mappings()]
 @app.get('/api/status')
 def status():
     with engine.connect() as c:
@@ -287,7 +315,7 @@ def status():
             registered_ranks=c.execute(select(func.count(func.distinct(seeds.c.rank))).where(*recent)).scalar()
             valid_ranks=c.execute(select(func.count(func.distinct(seeds.c.rank))).select_from(seeds.join(lineups,seeds.c.nickname==lineups.c.nickname)).where(*recent,lineups.c.match_at>=now()-7*86400,lineups.c.fetched_at>=now()-29*86400)).scalar()
             coverage.append(dict(target=cap,registered=registered_ranks,valid=valid_ranks))
-    return dict(registered=n,valid_lineups=fresh,api_calls=q,api_limit=config_int('DAILY_API_LIMIT',900,1,50000),configured=bool(os.getenv('NEXON_API_KEY')),running=lock.locked(),last_collected=iso(last),last_message=s.get('last_message'),last_attempt=iso(int(s.get('last_start') or 0)),last_finish=iso(int(s.get('last_finish') or 0)),teams=teams,automatic=os.getenv('AUTO_COLLECT','0')=='1',progress=dict(progress),version='0.5',formations=formations,latest_snapshot=iso(latest_snapshot),fresh_ranked=fresh_ranked,fresh_ranked_lineups=fresh_ranked_lineups,season_warning=s.get('season_warning'),season_source=s.get('season_source'),coverage=coverage)
+    return dict(registered=n,valid_lineups=fresh,api_calls=q,api_limit=config_int('DAILY_API_LIMIT',900,1,50000),configured=bool(os.getenv('NEXON_API_KEY')),running=lock.locked(),last_collected=iso(last),last_message=s.get('last_message'),last_attempt=iso(int(s.get('last_start') or 0)),last_finish=iso(int(s.get('last_finish') or 0)),teams=teams,automatic=os.getenv('AUTO_COLLECT','0')=='1',progress=dict(progress),version='0.6',formations=formations,latest_snapshot=iso(latest_snapshot),fresh_ranked=fresh_ranked,fresh_ranked_lineups=fresh_ranked_lineups,season_warning=s.get('season_warning'),season_source=s.get('season_source'),coverage=coverage)
 
 GROUPS={'ST':{'LS','ST','RS'},'CF':{'LF','CF','RF'},'CAM':{'LAM','CAM','RAM'},'CM':{'LCM','CM','RCM'},'CDM':{'LDM','CDM','RDM'},'LM':{'LM','LW'},'RM':{'RM','RW'},'CB':{'LCB','CB','RCB','SW'},'LB':{'LB','LWB'},'RB':{'RB','RWB'},'GK':{'GK'}}
 def aggregate(rows,positions,selected,by_grade):
@@ -324,3 +352,19 @@ def rankings(team:str='',min_bp:int=0,max_bp:int=0,position:str='ST',by_grade:bo
         gc=grade_counts[spid]; highest=max(gc.values()); modes=sorted(g for g,v in gc.items() if v==highest)
         out.append(dict(rank=rank,spid=spid,name=names.get(spid,f'SPID {spid}'),season=season.get('name','미확인'),season_image=season.get('image'),player_image=f'{IMAGE_BASE}/live/externalAssets/common/playersAction/p{spid}.png',player_image_fallback=f'{IMAGE_BASE}/live/externalAssets/common/players/p{spid%1000000}.png',grade=grade,modal_grades=modes,grade_distribution=[dict(grade=g,count=v) for g,v in sorted(gc.items())],count=n,pick_rate=round(n/total*100,2)))
     return dict(squads=len({r['nickname'] for r in rows}),slots=total,rows=out,warning='표본 30스쿼드 미만: 참고용' if len({r['nickname'] for r in rows})<30 else None)
+
+
+@app.get('/api/meta-summary')
+def meta_summary(min_bp:int=0,max_bp:int=0,max_rank:int=10000,snapshot_days:int=1):
+    if min_bp<0 or max_bp<0 or (max_bp and min_bp>=max_bp) or not 1<=max_rank<=10000 or snapshot_days not in (1,7): raise HTTPException(400,'필터 오류')
+    with engine.connect() as c:
+        latest=c.execute(select(func.max(seeds.c.snapshot_at)).where(seeds.c.rank.is_not(None),seeds.c.snapshot_at>=now()-snapshot_days*86400)).scalar()
+        rows=c.execute(select(seeds.c.rank,seeds.c.team,seeds.c.formation,seeds.c.value_bp).where(seeds.c.rank<=max_rank,seeds.c.snapshot_at==latest)).mappings().all() if latest else []
+    # Exclude ambiguous duplicate ranks instead of inflating counts.
+    ranks=Counter(r['rank'] for r in rows)
+    rows=[r for r in rows if ranks[r['rank']]==1]
+    if min_bp or max_bp: rows=[r for r in rows if r['value_bp'] is not None and r['value_bp']>=min_bp and (not max_bp or r['value_bp']<max_bp)]
+    def grouped(key):
+        counts=Counter(r[key] or '미확인' for r in rows)
+        return [dict(name=k,count=v,rate=round(100*v/len(rows),2)) for k,v in sorted(counts.items(),key=lambda x:(-x[1],x[0]))]
+    return dict(sample=len(rows),snapshot_at=iso(latest),teams=grouped('team'),formations=grouped('formation'),ambiguous_ranks=sum(v>1 for v in ranks.values()))
