@@ -1,10 +1,12 @@
-import os, csv, io, time, threading, secrets, re
+import os, csv, io, time, threading, secrets, re, plistlib
+from urllib.parse import urlparse, parse_qs
+from bs4 import BeautifulSoup
 from datetime import datetime, timezone, timedelta
 from contextlib import asynccontextmanager
 from collections import Counter
 from pathlib import Path
 import requests
-from fastapi import FastAPI, HTTPException, Header
+from fastapi import FastAPI, HTTPException, Header, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -24,6 +26,7 @@ meta=Table('metadata',m,Column('kind',String(30),primary_key=True),Column('id',I
 quota=Table('quota',m,Column('day',String(10),primary_key=True),Column('calls',Integer,nullable=False))
 state=Table('state',m,Column('key',String(50),primary_key=True),Column('value',Text))
 lock=threading.Lock(); stop=threading.Event()
+progress={'total':0,'processed':0,'success':0,'failed':0}
 
 def now(): return int(time.time())
 def iso(t): return datetime.fromtimestamp(t,timezone.utc).isoformat() if t else None
@@ -105,15 +108,18 @@ def collect_one(row):
 def run_batch(n):
     if not lock.acquire(blocking=False): return {'busy':True}
     ok=bad=0; fatal=None
+    progress.update(total=0,processed=0,success=0,failed=0)
     try:
         put_state('last_start',now()); purge(); sync_meta()
         with engine.connect() as c: rows=c.execute(select(seeds).where(seeds.c.checked_at<now()-3600).order_by(seeds.c.checked_at,seeds.c.rank).limit(n)).mappings().all()
+        progress['total']=len(rows)
         for row in rows:
             err=None
             try: collect_one(row); ok+=1
             except Exception as e:
                 err=str(e)[:180]; bad+=1
             with engine.begin() as c: c.execute(update(seeds).where(seeds.c.nickname==row['nickname']).values(checked_at=now(),error=err))
+            progress.update(processed=ok+bad,success=ok,failed=bad)
             if err and any(x in err for x in ['HTTP 403','HTTP 401','HTTP 429','일일 API 호출 한도','미설정']): fatal=err; break
     except Exception as e: fatal=str(e)[:180]
     finally:
@@ -151,7 +157,9 @@ class Batch(BaseModel):
     limit:int=Field(default=5,ge=1,le=100)
 
 def parse_csv(text):
-    reader=csv.DictReader(io.StringIO(text.lstrip('\ufeff')))
+    text=text.lstrip('\ufeff').strip()
+    if text and ',' not in text and text.splitlines()[0].strip()!='nickname': text='nickname\n'+text
+    reader=csv.DictReader(io.StringIO(text))
     if 'nickname' not in (reader.fieldnames or []): raise ValueError('CSV 첫 행에 nickname 열 필요')
     rows=[]
     for i,r in enumerate(reader,2):
@@ -166,17 +174,60 @@ def parse_csv(text):
         rows.append(dict(nickname=name,rank=rank,team=(r.get('team') or '').strip()[:200] or None,value_bp=value,formation=(r.get('formation') or '').strip()[:50] or None,snapshot_at=snap,checked_at=0,error=None))
     if not rows or len(rows)>10000: raise ValueError('1~10,000행 입력 필요')
     return rows
+def store_seeds(rows):
+    if not lock.acquire(blocking=False): raise HTTPException(409,'수집 중에는 목록 변경 불가')
+    count=0
+    try:
+        with engine.begin() as c:
+            for r in {r['nickname']:r for r in rows}.values():
+                old=c.execute(select(seeds).where(seeds.c.nickname==r['nickname'])).mappings().first()
+                if old and (old['snapshot_at']>r['snapshot_at'] or (r['rank'] is None and old['rank'] is not None)): continue
+                if old: r=dict(r,checked_at=old['checked_at'],error=old['error'])
+                upsert(c,seeds,seeds.c.nickname==r['nickname'],r); count+=1
+    finally: lock.release()
+    return count
+
 @app.post('/api/admin/import')
 def import_seed(body:SeedInput,authorization:str|None=Header(None)):
     auth(authorization)
     try: rows=parse_csv(body.csv_text)
     except (ValueError,TypeError,KeyError) as e: raise HTTPException(400,str(e))
-    if not lock.acquire(blocking=False): raise HTTPException(409,'수집 중에는 목록 변경 불가')
+    return {'imported':store_seeds(rows),'parsed':len(rows)}
+
+def parse_archive(data):
     try:
-        with engine.begin() as c:
-            for r in rows: upsert(c,seeds,seeds.c.nickname==r['nickname'],r)
-    finally: lock.release()
-    return {'imported':len({r['nickname'] for r in rows})}
+        main=plistlib.loads(data)['WebMainResource']; url=urlparse(main['WebResourceURL']); html=main['WebResourceData']
+    except Exception: raise ValueError('Safari webarchive 파일을 읽을 수 없음') from None
+    if url.scheme!='https' or url.hostname!='fconline.nexon.com' or url.path.rstrip('/')!='/datacenter/rank' or parse_qs(url.query).get('rt')!=['1vs1']:
+        raise ValueError('FC온라인 공식 1vs1 랭킹 페이지 파일만 등록 가능')
+    soup=BeautifulSoup(html,'html.parser')
+    match=re.search(r'(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s*기준 데이터',soup.get_text(' ',strip=True))
+    if not match: raise ValueError('랭킹 기준 시각 확인 불가')
+    snapshot=datetime.fromisoformat(match.group(1)).replace(tzinfo=timezone(timedelta(hours=9)))
+    if not now()-29*86400<=int(snapshot.timestamp())<=now()+300: raise ValueError('랭킹 스냅샷 기간 오류')
+    rows=[]
+    for coach in soup.select('.tr .td.rank_coach'):
+        tr=coach.parent
+        name=coach.select_one('.coach_wrap .name'); rank=tr.select_one('.td.rank_no'); price=coach.select_one('.price'); team=tr.select_one('.td.team_color .inner'); formation=tr.select_one('.td.formation')
+        if not name or not rank or not price or not formation: raise ValueError('랭킹 행 구조 변경: 자동 등록 중지')
+        teamname=' '.join(str(t).strip() for t in team.find_all(string=True,recursive=False) if str(t).strip()) if team else ''
+        bp=(price.get('title') or price.get('alt') or '').replace(',','').strip()
+        r=int(rank.get_text(strip=True).replace(',','')); nick=name.get_text(strip=True)
+        if not bp.isdigit() or not 1<=r<=10000 or not nick or len(nick)>100 or int(bp)>=2**63: raise ValueError('랭킹 값 검증 실패')
+        rows.append(dict(nickname=nick,rank=r,team=teamname[:200] or None,value_bp=int(bp),formation=formation.get_text(strip=True)[:50],snapshot_at=int(snapshot.timestamp()),checked_at=0,error=None))
+    if not rows or len(rows)>10000 or len({r['nickname'] for r in rows})!=len(rows): raise ValueError('랭킹 데이터 없음 또는 중복')
+    return rows
+
+@app.post('/api/admin/import-archive')
+async def import_archive(request:Request,authorization:str|None=Header(None)):
+    auth(authorization)
+    data=bytearray()
+    async for chunk in request.stream():
+        if len(data)+len(chunk)>35*1024*1024: raise HTTPException(413,'파일 35MB 한도 초과')
+        data.extend(chunk)
+    try: rows=parse_archive(bytes(data))
+    except (ValueError,TypeError,KeyError,OverflowError) as e: raise HTTPException(400,str(e))
+    return {'imported':store_seeds(rows),'parsed':len(rows),'snapshot_at':iso(rows[0]['snapshot_at'])}
 @app.post('/api/admin/collect')
 def collect(body:Batch,authorization:str|None=Header(None)):
     auth(authorization)
@@ -193,7 +244,7 @@ def status():
         s=dict(c.execute(select(state.c.key,state.c.value)).all()); n=c.execute(select(func.count()).select_from(seeds)).scalar(); q=c.execute(select(quota.c.calls).where(quota.c.day==day())).scalar() or 0
         fresh=c.execute(select(func.count()).select_from(lineups).where(lineups.c.match_at>=now()-7*86400)).scalar(); last=c.execute(select(func.max(lineups.c.fetched_at))).scalar()
         teams=c.execute(select(seeds.c.team).where(seeds.c.team.is_not(None),seeds.c.snapshot_at>=now()-86400).distinct().order_by(seeds.c.team)).scalars().all()
-    return dict(registered=n,valid_lineups=fresh,api_calls=q,api_limit=config_int('DAILY_API_LIMIT',900,1,1000),configured=bool(os.getenv('NEXON_API_KEY')),running=lock.locked(),last_collected=iso(last),last_message=s.get('last_message'),teams=teams,automatic=os.getenv('AUTO_COLLECT','0')=='1')
+    return dict(registered=n,valid_lineups=fresh,api_calls=q,api_limit=config_int('DAILY_API_LIMIT',900,1,1000),configured=bool(os.getenv('NEXON_API_KEY')),running=lock.locked(),last_collected=iso(last),last_message=s.get('last_message'),teams=teams,automatic=os.getenv('AUTO_COLLECT','0')=='1',progress=dict(progress),version='0.2')
 
 GROUPS={'ST':{'LS','ST','RS'},'CF':{'LF','CF','RF'},'CAM':{'LAM','CAM','RAM'},'CM':{'LCM','CM','RCM'},'CDM':{'LDM','CDM','RDM'},'LM':{'LM','LW'},'RM':{'RM','RW'},'CB':{'LCB','CB','RCB','SW'},'LB':{'LB','LWB'},'RB':{'RB','RWB'},'GK':{'GK'}}
 def aggregate(rows,positions,selected,by_grade):
