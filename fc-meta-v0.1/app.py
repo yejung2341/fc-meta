@@ -4,6 +4,8 @@ from bs4 import BeautifulSoup
 from datetime import datetime, timezone, timedelta
 from contextlib import asynccontextmanager
 from collections import Counter
+from functools import lru_cache
+from logging import getLogger
 from pathlib import Path
 import requests
 from fastapi import FastAPI, HTTPException, Header, Request
@@ -11,16 +13,24 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import create_engine, MetaData, Table, Column, String, Integer, BigInteger, Text, select, delete, update, insert, func, or_, and_
+from sqlalchemy.dialects.postgresql import insert as postgres_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 BASE='https://open.api.nexon.com'
 IMAGE_BASE='https://fco.dn.nexoncdn.co.kr'
 ROOT=Path(__file__).parent
+log=getLogger(__name__)
+ACCOUNT_ID_TTL=86400
+LOOKBACK_SECONDS=7*86400
+AUTO_INTERVAL=5*60
+SUCCESS_INTERVAL=12*3600
 DB=os.getenv('DATABASE_URL','sqlite:///fcmeta.db')
 if DB.startswith('postgres://'): DB=DB.replace('postgres://','postgresql+psycopg://',1)
 if DB.startswith('postgresql://'): DB=DB.replace('postgresql://','postgresql+psycopg://',1)
 engine=create_engine(DB, pool_pre_ping=True, **({'connect_args':{'check_same_thread':False}} if DB.startswith('sqlite') else {}))
 m=MetaData()
 seeds=Table('seeds',m,Column('nickname',String(100),primary_key=True),Column('rank',Integer),Column('team',String(200)),Column('value_bp',BigInteger),Column('formation',String(50)),Column('snapshot_at',BigInteger,nullable=False),Column('checked_at',BigInteger,nullable=False,default=0),Column('error',Text))
+account_ids=Table('account_ids',m,Column('nickname',String(100),primary_key=True),Column('ouid',String(200),nullable=False),Column('fetched_at',BigInteger,nullable=False))
 lineups=Table('lineups',m,Column('nickname',String(100),primary_key=True),Column('match_id',String(120),nullable=False),Column('match_at',BigInteger,nullable=False),Column('fetched_at',BigInteger,nullable=False),Column('result',String(10)))
 players=Table('players',m,Column('nickname',String(100),primary_key=True),Column('slot',Integer,primary_key=True),Column('spid',Integer,nullable=False),Column('grade',Integer,nullable=False),Column('pos',Integer,nullable=False))
 meta=Table('metadata',m,Column('kind',String(30),primary_key=True),Column('id',Integer,primary_key=True),Column('name',String(250)),Column('image',Text),Column('fetched_at',BigInteger,nullable=False))
@@ -37,14 +47,29 @@ def upsert(c,t,where,values):
     if not c.execute(update(t).where(where).values(**values)).rowcount: c.execute(insert(t).values(**values))
 def put_state(key,value):
     with engine.begin() as c: upsert(c,state,state.c.key==key,{'key':key,'value':str(value)})
+
+class NexonResponseError(RuntimeError):
+    def __init__(self, status_code, path, code):
+        self.status_code=status_code
+        super().__init__(f'넥슨 API HTTP {status_code} ({path}){code}')
+
+def reserve_api_call():
+    cap=config_int('DAILY_API_LIMIT',900,1,50000)
+    insert_for_db=sqlite_insert if engine.dialect.name=='sqlite' else postgres_insert
+    query=insert_for_db(quota).values(day=day(),calls=1)
+    query=query.on_conflict_do_update(
+        index_elements=[quota.c.day],
+        set_={'calls':quota.c.calls+1},
+        where=quota.c.calls<cap,
+    ).returning(quota.c.calls)
+    with engine.begin() as c:
+        if c.execute(query).scalar_one_or_none() is None:
+            raise RuntimeError('일일 API 호출 한도 도달')
+
 def api(path,params=None):
     key=os.getenv('NEXON_API_KEY','').strip()
     if not key: raise RuntimeError('NEXON_API_KEY 미설정')
-    d=day()
-    with engine.begin() as c:
-        n=c.execute(select(quota.c.calls).where(quota.c.day==d)).scalar() or 0
-        if n>=config_int('DAILY_API_LIMIT',900,1,50000): raise RuntimeError('일일 API 호출 한도 도달')
-        upsert(c,quota,quota.c.day==d,{'day':d,'calls':n+1})
+    reserve_api_call()
     time.sleep(.27)
     try: r=requests.get(BASE+path,params=params,headers={'x-nxopen-api-key':key},timeout=(5,20))
     except requests.RequestException as e: raise RuntimeError('넥슨 API 연결 실패: '+type(e).__name__) from None
@@ -54,7 +79,7 @@ def api(path,params=None):
             raw=r.json().get('error',{}).get('name','')
             if re.fullmatch(r'[A-Za-z0-9_]{1,60}',str(raw)): code=' / '+str(raw)
         except (ValueError,AttributeError,TypeError): pass
-        raise RuntimeError(f'넥슨 API HTTP {r.status_code} ({path}){code}')
+        raise NexonResponseError(r.status_code,path,code)
     try: return r.json()
     except ValueError: raise RuntimeError('API JSON 응답 해석 실패') from None
 
@@ -62,7 +87,7 @@ def season_values(rows):
     if not isinstance(rows,list): raise ValueError('클래스 메타데이터 목록 형식 오류')
     values=[]
     for x in rows:
-        ident=x.get('classId',x.get('seasonId',x.get('id')))
+        ident=x.get('class',x.get('classId',x.get('seasonId',x.get('id'))))
         name=x.get('className') or x.get('name') or x.get('seasonName')
         if ident is None or not isinstance(name,str) or not name.strip(): raise ValueError('클래스 ID/이름 필드 확인 필요')
         img=x.get('classImg') or x.get('seasonImg') or x.get('classImage') or x.get('image') or x.get('imageUrl')
@@ -119,21 +144,47 @@ def purge():
         old=select(lineups.c.nickname).where(lineups.c.fetched_at<cutoff)
         c.execute(delete(players).where(players.c.nickname.in_(old))); c.execute(delete(lineups).where(lineups.c.fetched_at<cutoff))
         expired=select(seeds.c.nickname).where(seeds.c.snapshot_at<cutoff)
+        c.execute(delete(account_ids).where(or_(account_ids.c.fetched_at<cutoff,account_ids.c.nickname.in_(expired))))
         c.execute(delete(players).where(players.c.nickname.in_(expired))); c.execute(delete(lineups).where(lineups.c.nickname.in_(expired))); c.execute(delete(seeds).where(seeds.c.snapshot_at<cutoff))
         c.execute(delete(meta).where(meta.c.fetched_at<cutoff)); c.execute(delete(quota).where(quota.c.day<(datetime.now(timezone.utc)-timedelta(days=29)).date().isoformat()))
 
-def collect_one(row):
-    name=row['nickname']; cutoff=now()-7*86400
+def resolve_account(name):
     ouid=api('/fconline/v1/id',{'nickname':name})['ouid']
+    if not isinstance(ouid,str) or not ouid or len(ouid)>200:
+        raise ValueError('구단주 식별자 형식 오류')
+    with engine.begin() as c:
+        upsert(c,account_ids,account_ids.c.nickname==name,dict(nickname=name,ouid=ouid,fetched_at=now()))
+    return ouid
+
+def match_ids(ouid,limit):
+    return api('/fconline/v1/user/match',{'ouid':ouid,'matchtype':50,'offset':0,'limit':limit})
+
+def collect_one(row, get_detail, *, force=False):
+    name=row['nickname']; cutoff=now()-LOOKBACK_SECONDS
     limit=config_int('MATCH_LOOKBACK',20,5,20)
-    ids=api('/fconline/v1/user/match',{'ouid':ouid,'matchtype':50,'offset':0,'limit':limit})
+    with engine.connect() as c:
+        cached=c.execute(select(account_ids).where(account_ids.c.nickname==name,account_ids.c.fetched_at>=now()-ACCOUNT_ID_TTL)).mappings().first()
+        previous=c.execute(select(lineups).where(lineups.c.nickname==name,lineups.c.match_at>=cutoff)).mappings().first()
+    if force: cached=None
+    ouid=cached['ouid'] if cached else resolve_account(name)
+    try:
+        ids=match_ids(ouid,limit)
+    except NexonResponseError as e:
+        if not cached or e.status_code not in (400,404): raise
+        with engine.begin() as c:
+            c.execute(delete(account_ids).where(account_ids.c.nickname==name))
+        ouid=resolve_account(name)
+        cached=None
+        ids=match_ids(ouid,limit)
     if not isinstance(ids,list): raise RuntimeError('매치 목록 형식 불일치')
     if not ids: raise RuntimeError('공식경기 목록 없음')
     recent=invalid=old=0; seen=set()
     for mid in ids[:limit]:
         if mid in seen: continue
         seen.add(mid)
-        detail=api('/fconline/v1/match-detail',{'matchid':mid})
+        if cached and previous and cached['fetched_at']<=previous['fetched_at'] and mid==previous['match_id']:
+            return
+        detail=get_detail(mid)
         try: mt=parse_date(detail['matchDate'])
         except (ValueError,KeyError,TypeError,OverflowError): invalid+=1; continue
         if mt<cutoff: old+=1; continue
@@ -155,23 +206,36 @@ def error_kind(err):
     if any(x in err for x in ('HTTP 401','HTTP 403','HTTP 429','일일 API 호출 한도','미설정')): return 'api_limit_auth'
     return 'other'
 
-def run_batch(n, force=False):
-    if not lock.acquire(blocking=False): return {'busy':True}
+def run_batch(n, force=False, *, reserved=False):
+    if not reserved and not lock.acquire(blocking=False): return {'busy':True}
     ok=bad=0; fatal=None
     progress.update(total=0,processed=0,success=0,failed=0)
     try:
         put_state('last_start',now()); purge()
         query=select(seeds)
         if not force:
+            current=now()
             slow=or_(*[seeds.c.error.contains(x) for x in ('HTTP 400','HTTP 404','공식경기 목록 없음','7일 초과','유효 선발 미확보','정상 경기 없음','선발 11명 확인 실패')])
-            query=query.where(or_(and_(slow,seeds.c.checked_at<now()-6*3600),and_(or_(seeds.c.error.is_(None),~slow),seeds.c.checked_at<now()-3600)))
+            query=query.where(or_(
+                and_(seeds.c.error.is_(None),seeds.c.checked_at<=current-SUCCESS_INTERVAL),
+                and_(slow,seeds.c.checked_at<=current-6*3600),
+                and_(~slow,seeds.c.checked_at<=current-3600),
+            ))
         with engine.connect() as c: rows=c.execute(query.order_by(seeds.c.checked_at,seeds.c.rank).limit(n)).mappings().all()
-        if not rows: fatal='수집 대상 없음: 등록 목록 또는 재수집 제한(일반 1시간, 일부 실패 6시간) 확인'
+        if not rows: fatal='수집 대기 중: 정상 재확인 12시간, 실패 재시도 1~6시간'
         else: sync_meta()
         progress['total']=len(rows)
+
+        @lru_cache(maxsize=128)
+        def get_detail(mid):
+            return api('/fconline/v1/match-detail',{'matchid':mid})
+
         for row in rows:
+            if stop.is_set():
+                fatal='서버 종료로 수집 중단'
+                break
             err=None
-            try: collect_one(row); ok+=1
+            try: collect_one(row,get_detail,force=force); ok+=1
             except Exception as e:
                 err=str(e)[:180]; bad+=1
             with engine.begin() as c: c.execute(update(seeds).where(seeds.c.nickname==row['nickname']).values(checked_at=now(),error=err))
@@ -179,14 +243,25 @@ def run_batch(n, force=False):
             if err and any(x in err for x in ['HTTP 403','HTTP 401','HTTP 429','일일 API 호출 한도','미설정']): fatal=err; break
     except Exception as e: fatal=str(e)[:180]
     finally:
-        put_state('last_finish',now()); put_state('last_message',fatal or f'성공 {ok}명 / 실패 {bad}명'); lock.release()
+        try:
+            if ok: put_state('last_success',now())
+            put_state('last_finish',now())
+            put_state('last_message',fatal or f'성공 {ok}명 / 실패 {bad}명')
+        except Exception:
+            log.error('수집 완료 상태를 데이터베이스에 기록하지 못했습니다.')
+        finally:
+            lock.release()
     return {'success':ok,'failed':bad,'error':fatal}
 
 def loop():
     while not stop.is_set():
-        if os.getenv('AUTO_COLLECT','0')=='1': run_batch(config_int('COLLECT_BATCH',10,1,100))
+        delay=3600
+        if os.getenv('AUTO_COLLECT','0')=='1':
+            outcome=run_batch(config_int('COLLECT_BATCH',10,1,100))
+            if error_kind(outcome.get('error'))!='api_limit_auth':
+                delay=AUTO_INTERVAL
         else: purge()
-        stop.wait(3600)
+        stop.wait(delay)
 
 @asynccontextmanager
 async def lifespan(app):
@@ -292,8 +367,12 @@ async def import_archive(request:Request,authorization:str|None=Header(None)):
 @app.post('/api/admin/collect')
 def collect(body:Batch,authorization:str|None=Header(None)):
     auth(authorization)
-    if lock.locked(): raise HTTPException(409,'이미 수집 중')
-    threading.Thread(target=run_batch,args=(body.limit,body.force),daemon=True).start()
+    if not lock.acquire(blocking=False): raise HTTPException(409,'이미 수집 중')
+    try:
+        threading.Thread(target=run_batch,args=(body.limit,body.force),kwargs={'reserved':True},daemon=True).start()
+    except Exception:
+        lock.release()
+        raise
     return {'accepted':True,'message':'서버 수집 작업 요청됨. 상태 화면에서 확인하세요.'}
 @app.get('/api/admin/errors')
 def errors(authorization:str|None=Header(None)):
@@ -310,12 +389,12 @@ def status():
         fresh_ranked=c.execute(select(func.count()).select_from(seeds).where(seeds.c.rank.is_not(None),seeds.c.snapshot_at>=now()-86400)).scalar()
         fresh_ranked_lineups=c.execute(select(func.count()).select_from(lineups.join(seeds,lineups.c.nickname==seeds.c.nickname)).where(seeds.c.rank.is_not(None),seeds.c.snapshot_at>=now()-86400,lineups.c.match_at>=now()-7*86400,lineups.c.fetched_at>=now()-29*86400)).scalar()
         coverage=[]
-        for cap in (100,500,1000,10000):
+        for cap in (100,500,1000,3000,10000):
             recent=(seeds.c.rank<=cap,seeds.c.snapshot_at>=now()-86400)
             registered_ranks=c.execute(select(func.count(func.distinct(seeds.c.rank))).where(*recent)).scalar()
             valid_ranks=c.execute(select(func.count(func.distinct(seeds.c.rank))).select_from(seeds.join(lineups,seeds.c.nickname==lineups.c.nickname)).where(*recent,lineups.c.match_at>=now()-7*86400,lineups.c.fetched_at>=now()-29*86400)).scalar()
             coverage.append(dict(target=cap,registered=registered_ranks,valid=valid_ranks))
-    return dict(registered=n,valid_lineups=fresh,api_calls=q,api_limit=config_int('DAILY_API_LIMIT',900,1,50000),configured=bool(os.getenv('NEXON_API_KEY')),running=lock.locked(),last_collected=iso(last),last_message=s.get('last_message'),last_attempt=iso(int(s.get('last_start') or 0)),last_finish=iso(int(s.get('last_finish') or 0)),teams=teams,automatic=os.getenv('AUTO_COLLECT','0')=='1',progress=dict(progress),version='0.6',formations=formations,latest_snapshot=iso(latest_snapshot),fresh_ranked=fresh_ranked,fresh_ranked_lineups=fresh_ranked_lineups,season_warning=s.get('season_warning'),season_source=s.get('season_source'),coverage=coverage)
+    return dict(registered=n,valid_lineups=fresh,api_calls=q,api_limit=config_int('DAILY_API_LIMIT',900,1,50000),configured=bool(os.getenv('NEXON_API_KEY')),running=lock.locked(),last_collected=iso(max(last or 0,int(s.get('last_success') or 0))),last_message=s.get('last_message'),last_attempt=iso(int(s.get('last_start') or 0)),last_finish=iso(int(s.get('last_finish') or 0)),teams=teams,automatic=os.getenv('AUTO_COLLECT','0')=='1',progress=dict(progress),version='0.6',formations=formations,latest_snapshot=iso(latest_snapshot),fresh_ranked=fresh_ranked,fresh_ranked_lineups=fresh_ranked_lineups,season_warning=s.get('season_warning'),season_source=s.get('season_source'),coverage=coverage)
 
 GROUPS={'ST':{'LS','ST','RS'},'CF':{'LF','CF','RF'},'CAM':{'LAM','CAM','RAM'},'CM':{'LCM','CM','RCM'},'CDM':{'LDM','CDM','RDM'},'LM':{'LM','LW'},'RM':{'RM','RW'},'CB':{'LCB','CB','RCB','SW'},'LB':{'LB','LWB'},'RB':{'RB','RWB'},'GK':{'GK'}}
 def aggregate(rows,positions,selected,by_grade):
