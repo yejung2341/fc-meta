@@ -12,7 +12,7 @@ from fastapi import FastAPI, HTTPException, Header, Request
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from sqlalchemy import create_engine, MetaData, Table, Column, String, Integer, BigInteger, Text, select, delete, update, insert, func, or_, and_
+from sqlalchemy import create_engine, MetaData, Table, Column, String, Integer, BigInteger, Text, select, delete, update, insert, func, or_, and_, exists
 from sqlalchemy.dialects.postgresql import insert as postgres_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
@@ -30,6 +30,15 @@ if DB.startswith('postgresql://'): DB=DB.replace('postgresql://','postgresql+psy
 engine=create_engine(DB, pool_pre_ping=True, **({'connect_args':{'check_same_thread':False}} if DB.startswith('sqlite') else {}))
 m=MetaData()
 seeds=Table('seeds',m,Column('nickname',String(100),primary_key=True),Column('rank',Integer),Column('team',String(200)),Column('value_bp',BigInteger),Column('formation',String(50)),Column('snapshot_at',BigInteger,nullable=False),Column('checked_at',BigInteger,nullable=False,default=0),Column('error',Text))
+ranking_observations = Table(
+    'ranking_observations', m,
+    Column('snapshot_at', BigInteger, primary_key=True),
+    Column('rank', Integer, primary_key=True),
+    Column('nickname', String(100), primary_key=True),
+    Column('team', String(200)),
+    Column('value_bp', BigInteger),
+    Column('formation', String(50)),
+)
 account_ids=Table('account_ids',m,Column('nickname',String(100),primary_key=True),Column('ouid',String(200),nullable=False),Column('fetched_at',BigInteger,nullable=False))
 lineups=Table('lineups',m,Column('nickname',String(100),primary_key=True),Column('match_id',String(120),nullable=False),Column('match_at',BigInteger,nullable=False),Column('fetched_at',BigInteger,nullable=False),Column('result',String(10)))
 players=Table('players',m,Column('nickname',String(100),primary_key=True),Column('slot',Integer,primary_key=True),Column('spid',Integer,nullable=False),Column('grade',Integer,nullable=False),Column('pos',Integer,nullable=False))
@@ -47,6 +56,33 @@ def upsert(c,t,where,values):
     if not c.execute(update(t).where(where).values(**values)).rowcount: c.execute(insert(t).values(**values))
 def put_state(key,value):
     with engine.begin() as c: upsert(c,state,state.c.key==key,{'key':key,'value':str(value)})
+
+def observation_insert():
+    insert_for_db = sqlite_insert if engine.dialect.name == 'sqlite' else postgres_insert
+    return insert_for_db(ranking_observations)
+
+def backfill_observations():
+    columns = ranking_observations.columns.keys()
+    existing = select(*(seeds.c[key] for key in columns)).where(seeds.c.rank.is_not(None))
+    with engine.begin() as c:
+        c.execute(observation_insert().from_select(columns, existing).on_conflict_do_nothing())
+
+def snapshot_cohort(connection, cutoff, stamp=None):
+    observations = ranking_observations.c
+    if stamp is None:
+        stamp = connection.scalar(select(func.max(observations.snapshot_at)).where(observations.snapshot_at >= cutoff))
+    return stamp, select(
+        observations.nickname, observations.rank, observations.team, observations.value_bp,
+        observations.formation, observations.snapshot_at,
+        func.count().over(partition_by=observations.rank).label('rank_count'),
+        func.count().over(partition_by=observations.nickname).label('nickname_count'),
+    ).where(observations.snapshot_at == stamp).subquery()
+
+def valid_snapshot_rows(cohort):
+    return (cohort.c.rank_count == 1, cohort.c.nickname_count == 1)
+
+def valid_lineup(current):
+    return (lineups.c.match_at >= current-LOOKBACK_SECONDS, lineups.c.fetched_at >= current-29*86400)
 
 class NexonResponseError(RuntimeError):
     def __init__(self, status_code, path, code):
@@ -146,6 +182,7 @@ def purge():
         expired=select(seeds.c.nickname).where(seeds.c.snapshot_at<cutoff)
         c.execute(delete(account_ids).where(or_(account_ids.c.fetched_at<cutoff,account_ids.c.nickname.in_(expired))))
         c.execute(delete(players).where(players.c.nickname.in_(expired))); c.execute(delete(lineups).where(lineups.c.nickname.in_(expired))); c.execute(delete(seeds).where(seeds.c.snapshot_at<cutoff))
+        c.execute(delete(ranking_observations).where(ranking_observations.c.snapshot_at < cutoff))
         c.execute(delete(meta).where(meta.c.fetched_at<cutoff)); c.execute(delete(quota).where(quota.c.day<(datetime.now(timezone.utc)-timedelta(days=29)).date().isoformat()))
 
 def resolve_account(name):
@@ -213,15 +250,19 @@ def run_batch(n, force=False, *, reserved=False):
     try:
         put_state('last_start',now()); purge()
         query=select(seeds)
+        current=now()
         if not force:
-            current=now()
             slow=or_(*[seeds.c.error.contains(x) for x in ('HTTP 400','HTTP 404','공식경기 목록 없음','7일 초과','유효 선발 미확보','정상 경기 없음','선발 11명 확인 실패')])
             query=query.where(or_(
                 and_(seeds.c.error.is_(None),seeds.c.checked_at<=current-SUCCESS_INTERVAL),
                 and_(slow,seeds.c.checked_at<=current-6*3600),
                 and_(~slow,seeds.c.checked_at<=current-3600),
             ))
-        with engine.connect() as c: rows=c.execute(query.order_by(seeds.c.checked_at,seeds.c.rank).limit(n)).mappings().all()
+        has_lineup = exists(select(lineups.c.nickname).where(lineups.c.nickname == seeds.c.nickname, *valid_lineup(current)))
+        with engine.connect() as c:
+            rows = c.execute(query.order_by(
+                has_lineup, seeds.c.rank.is_(None), seeds.c.checked_at, seeds.c.rank, seeds.c.nickname,
+            ).limit(n)).mappings().all()
         if not rows: fatal='수집 대기 중: 정상 재확인 12시간, 실패 재시도 1~6시간'
         else: sync_meta()
         progress['total']=len(rows)
@@ -265,7 +306,7 @@ def loop():
 
 @asynccontextmanager
 async def lifespan(app):
-    m.create_all(engine); purge(); stop.clear()
+    m.create_all(engine); backfill_observations(); purge(); stop.clear()
     t=threading.Thread(target=loop,daemon=True); t.start()
     yield
     stop.set()
@@ -311,7 +352,20 @@ def store_seeds(rows):
     count=0
     try:
         with engine.begin() as c:
-            for r in {r['nickname']:r for r in rows}.values():
+            observations = {
+                (r['snapshot_at'], r['rank'], r['nickname']): {key: r[key] for key in ranking_observations.columns.keys()}
+                for r in rows if r['rank'] is not None
+            }
+            if observations:
+                statement = observation_insert()
+                c.execute(statement.on_conflict_do_update(
+                    index_elements=list(ranking_observations.primary_key.columns),
+                    set_={key: statement.excluded[key] for key in ('team', 'value_bp', 'formation')},
+                ), list(observations.values()))
+            latest_rows = {}
+            for r in sorted(rows, key=lambda r: (r['rank'] is not None, r['snapshot_at'])):
+                latest_rows[r['nickname']] = r
+            for r in latest_rows.values():
                 old=c.execute(select(seeds).where(seeds.c.nickname==r['nickname'])).mappings().first()
                 if old and (old['snapshot_at']>r['snapshot_at'] or (r['rank'] is None and old['rank'] is not None)): continue
                 if old: r=dict(r,checked_at=old['checked_at'],error=old['error'])
@@ -380,21 +434,25 @@ def errors(authorization:str|None=Header(None)):
     with engine.connect() as c: return [dict(r,category=error_kind(r['error'])) for r in c.execute(select(seeds.c.nickname,seeds.c.error).where(seeds.c.error.is_not(None)).order_by(seeds.c.rank).limit(100)).mappings()]
 @app.get('/api/status')
 def status():
+    current = now()
     with engine.connect() as c:
         s=dict(c.execute(select(state.c.key,state.c.value)).all()); n=c.execute(select(func.count()).select_from(seeds)).scalar(); q=c.execute(select(quota.c.calls).where(quota.c.day==day())).scalar() or 0
         fresh=c.execute(select(func.count()).select_from(lineups).where(lineups.c.match_at>=now()-7*86400)).scalar(); last=c.execute(select(func.max(lineups.c.fetched_at))).scalar()
         teams=c.execute(select(seeds.c.team).where(seeds.c.team.is_not(None),seeds.c.snapshot_at>=now()-7*86400).distinct().order_by(seeds.c.team)).scalars().all()
         formations=c.execute(select(seeds.c.formation).where(seeds.c.formation.is_not(None),seeds.c.snapshot_at>=now()-7*86400).distinct().order_by(seeds.c.formation)).scalars().all()
-        latest_snapshot=c.execute(select(func.max(seeds.c.snapshot_at)).where(seeds.c.rank.is_not(None))).scalar()
+        latest_snapshot=c.scalar(select(func.max(ranking_observations.c.snapshot_at)))
         fresh_ranked=c.execute(select(func.count()).select_from(seeds).where(seeds.c.rank.is_not(None),seeds.c.snapshot_at>=now()-86400)).scalar()
         fresh_ranked_lineups=c.execute(select(func.count()).select_from(lineups.join(seeds,lineups.c.nickname==seeds.c.nickname)).where(seeds.c.rank.is_not(None),seeds.c.snapshot_at>=now()-86400,lineups.c.match_at>=now()-7*86400,lineups.c.fetched_at>=now()-29*86400)).scalar()
         coverage=[]
+        coverage_snapshot, cohort = snapshot_cohort(c, current-86400)
         for cap in (100,500,1000,3000,10000):
-            recent=(seeds.c.rank<=cap,seeds.c.snapshot_at>=now()-86400)
-            registered_ranks=c.execute(select(func.count(func.distinct(seeds.c.rank))).where(*recent)).scalar()
-            valid_ranks=c.execute(select(func.count(func.distinct(seeds.c.rank))).select_from(seeds.join(lineups,seeds.c.nickname==lineups.c.nickname)).where(*recent,lineups.c.match_at>=now()-7*86400,lineups.c.fetched_at>=now()-29*86400)).scalar()
+            recent = (cohort.c.rank <= cap, *valid_snapshot_rows(cohort))
+            registered_ranks = c.scalar(select(func.count()).select_from(cohort).where(*recent))
+            valid_ranks = c.scalar(select(func.count()).select_from(cohort.join(
+                lineups, cohort.c.nickname == lineups.c.nickname,
+            )).where(*recent, *valid_lineup(current)))
             coverage.append(dict(target=cap,registered=registered_ranks,valid=valid_ranks))
-    return dict(registered=n,valid_lineups=fresh,api_calls=q,api_limit=config_int('DAILY_API_LIMIT',900,1,50000),configured=bool(os.getenv('NEXON_API_KEY')),running=lock.locked(),last_collected=iso(max(last or 0,int(s.get('last_success') or 0))),last_message=s.get('last_message'),last_attempt=iso(int(s.get('last_start') or 0)),last_finish=iso(int(s.get('last_finish') or 0)),teams=teams,automatic=os.getenv('AUTO_COLLECT','0')=='1',progress=dict(progress),version='0.6',formations=formations,latest_snapshot=iso(latest_snapshot),fresh_ranked=fresh_ranked,fresh_ranked_lineups=fresh_ranked_lineups,season_warning=s.get('season_warning'),season_source=s.get('season_source'),coverage=coverage)
+    return dict(registered=n,valid_lineups=fresh,api_calls=q,api_limit=config_int('DAILY_API_LIMIT',900,1,50000),configured=bool(os.getenv('NEXON_API_KEY')),running=lock.locked(),last_collected=iso(max(last or 0,int(s.get('last_success') or 0))),last_message=s.get('last_message'),last_attempt=iso(int(s.get('last_start') or 0)),last_finish=iso(int(s.get('last_finish') or 0)),teams=teams,automatic=os.getenv('AUTO_COLLECT','0')=='1',progress=dict(progress),version='0.6',formations=formations,latest_snapshot=iso(latest_snapshot),fresh_ranked=fresh_ranked,fresh_ranked_lineups=fresh_ranked_lineups,season_warning=s.get('season_warning'),season_source=s.get('season_source'),coverage=coverage,coverage_snapshot=iso(coverage_snapshot))
 
 GROUPS={'ST':{'LS','ST','RS'},'CF':{'LF','CF','RF'},'CAM':{'LAM','CAM','RAM'},'CM':{'LCM','CM','RCM'},'CDM':{'LDM','CDM','RDM'},'LM':{'LM','LW'},'RM':{'RM','RW'},'CB':{'LCB','CB','RCB','SW'},'LB':{'LB','LWB'},'RB':{'RB','RWB'},'GK':{'GK'}}
 def aggregate(rows,positions,selected,by_grade):
@@ -407,22 +465,32 @@ def aggregate(rows,positions,selected,by_grade):
 @app.get('/api/rankings')
 def rankings(team:str='',min_bp:int=0,max_bp:int=0,position:str='ST',by_grade:bool=False,max_rank:int=10000,formation:str='',snapshot_days:int=1,ranked_only:bool=False):
     if min_bp<0 or max_bp<0 or (max_bp and min_bp>=max_bp) or not 1<=max_rank<=10000 or position not in {*GROUPS,'ALL'} or snapshot_days not in (1,7): raise HTTPException(400,'필터 오류')
-    j=players.join(lineups,players.c.nickname==lineups.c.nickname).join(seeds,seeds.c.nickname==players.c.nickname)
-    q=select(players.c.nickname,players.c.spid,players.c.grade,players.c.pos).select_from(j).where(lineups.c.match_at>=now()-7*86400,lineups.c.fetched_at>=now()-29*86400,seeds.c.snapshot_at>=now()-29*86400)
-    if team or min_bp or max_bp or max_rank<10000 or formation or ranked_only: q=q.where(seeds.c.snapshot_at>=now()-snapshot_days*86400)
-    if ranked_only: q=q.where(seeds.c.rank.is_not(None))
-    if formation: q=q.where(seeds.c.formation==formation)
-    if team: q=q.where(seeds.c.team==team)
-    if min_bp: q=q.where(seeds.c.value_bp>=min_bp)
-    if max_bp: q=q.where(seeds.c.value_bp<max_bp)
-    if max_rank<10000: q=q.where(seeds.c.rank<=max_rank)
+    current = now()
+    official = ranked_only or max_rank < 10000
+    stamp = None
     with engine.connect() as c:
-        rows=c.execute(q).mappings().all(); md=c.execute(select(meta).where(meta.c.fetched_at>=now()-29*86400)).mappings().all()
+        source = seeds
+        if official:
+            stamp, source = snapshot_cohort(c, current-snapshot_days*86400)
+        fields = source.c
+        joined = players.join(lineups, players.c.nickname == lineups.c.nickname).join(source, fields.nickname == players.c.nickname)
+        q = select(players.c.nickname, players.c.spid, players.c.grade, players.c.pos, fields.snapshot_at).select_from(joined)
+        q = q.where(*valid_lineup(current))
+        if official: q = q.where(*valid_snapshot_rows(source), fields.rank <= max_rank)
+        else: q = q.where(fields.snapshot_at >= current-(snapshot_days if team or min_bp or max_bp or formation else 29)*86400)
+        if formation: q = q.where(fields.formation == formation)
+        if team: q = q.where(fields.team == team)
+        if min_bp: q = q.where(fields.value_bp >= min_bp)
+        if max_bp: q = q.where(fields.value_bp < max_bp)
+        rows = c.execute(q).mappings().all()
+        md = c.execute(select(meta).where(meta.c.fetched_at >= current-29*86400)).mappings().all()
     names={r['id']:r['name'] for r in md if r['kind']=='player'}; seasons={r['id']:r for r in md if r['kind']=='season'}; positions={r['id']:r['name'] for r in md if r['kind']=='position'}
     counts,total=aggregate(rows,positions,position,by_grade); out=[]
     grade_counts={}
+    position_squads = set()
     for r in rows:
         if position!='ALL' and positions.get(r['pos']) not in GROUPS[position]: continue
+        position_squads.add(r['nickname'])
         grade_counts.setdefault(r['spid'],Counter())[r['grade']]+=1
     last_count=None; rank=0
     for i,((spid,grade),n) in enumerate(sorted(counts.items(),key=lambda item:(-item[1],item[0][0],item[0][1] or 0))[:100],1):
@@ -430,20 +498,46 @@ def rankings(team:str='',min_bp:int=0,max_bp:int=0,position:str='ST',by_grade:bo
         season=seasons.get(spid//1000000,{})
         gc=grade_counts[spid]; highest=max(gc.values()); modes=sorted(g for g,v in gc.items() if v==highest)
         out.append(dict(rank=rank,spid=spid,name=names.get(spid,f'SPID {spid}'),season=season.get('name','미확인'),season_image=season.get('image'),player_image=f'{IMAGE_BASE}/live/externalAssets/common/playersAction/p{spid}.png',player_image_fallback=f'{IMAGE_BASE}/live/externalAssets/common/players/p{spid%1000000}.png',grade=grade,modal_grades=modes,grade_distribution=[dict(grade=g,count=v) for g,v in sorted(gc.items())],count=n,pick_rate=round(n/total*100,2)))
-    return dict(squads=len({r['nickname'] for r in rows}),slots=total,rows=out,warning='표본 30스쿼드 미만: 참고용' if len({r['nickname'] for r in rows})<30 else None)
+    return dict(squads=len({r['nickname'] for r in rows}), slots=total, rows=out,
+                position_squads=len(position_squads), snapshot_at=iso(stamp),
+                snapshot_from=iso(min((r['snapshot_at'] for r in rows), default=None)),
+                snapshot_to=iso(max((r['snapshot_at'] for r in rows), default=None)),
+                warning='포지션 표본 30스쿼드 미만: 참고용' if len(position_squads)<30 else None)
 
 
 @app.get('/api/meta-summary')
-def meta_summary(min_bp:int=0,max_bp:int=0,max_rank:int=10000,snapshot_days:int=1):
+def meta_summary(min_bp:int=0,max_bp:int=0,max_rank:int=10000,snapshot_days:int=1,snapshot_at:str=''):
     if min_bp<0 or max_bp<0 or (max_bp and min_bp>=max_bp) or not 1<=max_rank<=10000 or snapshot_days not in (1,7): raise HTTPException(400,'필터 오류')
+    current = now()
+    requested = None
+    if snapshot_at:
+        try: requested = parse_date(snapshot_at)
+        except (ValueError, OverflowError) as e: raise HTTPException(400, '랭킹 기준 시각 오류') from e
+        if not current-29*86400 <= requested <= current+300: raise HTTPException(400, '랭킹 기준 시각 범위 오류')
     with engine.connect() as c:
-        latest=c.execute(select(func.max(seeds.c.snapshot_at)).where(seeds.c.rank.is_not(None),seeds.c.snapshot_at>=now()-snapshot_days*86400)).scalar()
-        rows=c.execute(select(seeds.c.rank,seeds.c.team,seeds.c.formation,seeds.c.value_bp).where(seeds.c.rank<=max_rank,seeds.c.snapshot_at==latest)).mappings().all() if latest else []
-    # Exclude ambiguous duplicate ranks instead of inflating counts.
-    ranks=Counter(r['rank'] for r in rows)
-    rows=[r for r in rows if ranks[r['rank']]==1]
+        latest, cohort = snapshot_cohort(c, current-snapshot_days*86400, requested)
+        candidates = c.execute(select(cohort).where(cohort.c.rank <= max_rank)).mappings().all()
+    rows = [r for r in candidates if r['rank_count'] == 1 and r['nickname_count'] == 1]
+    found = {r['rank'] for r in rows}
+    missing = [rank for rank in range(1, max_rank+1) if rank not in found] if latest else []
+    missing_ranges = []
+    for rank in missing:
+        if missing_ranges and missing_ranges[-1][1] == rank-1:
+            missing_ranges[-1][1] = rank
+        else:
+            missing_ranges.append([rank, rank])
     if min_bp or max_bp: rows=[r for r in rows if r['value_bp'] is not None and r['value_bp']>=min_bp and (not max_bp or r['value_bp']<max_bp)]
     def grouped(key):
         counts=Counter(r[key] or '미확인' for r in rows)
         return [dict(name=k,count=v,rate=round(100*v/len(rows),2)) for k,v in sorted(counts.items(),key=lambda x:(-x[1],x[0]))]
-    return dict(sample=len(rows),snapshot_at=iso(latest),teams=grouped('team'),formations=grouped('formation'),ambiguous_ranks=sum(v>1 for v in ranks.values()))
+    return dict(sample=len(rows), snapshot_at=iso(latest), teams=grouped('team'), formations=grouped('formation'),
+                ambiguous_ranks=len({r['rank'] for r in candidates if r['rank_count'] > 1 or r['nickname_count'] > 1}),
+                missing_rank_ranges=missing_ranges)
+
+@app.get('/api/snapshots')
+def snapshots():
+    fields = ranking_observations.c
+    query = select(fields.snapshot_at, func.count().label('observations'), func.max(fields.rank).label('last_rank'))
+    query = query.group_by(fields.snapshot_at).order_by(fields.snapshot_at.desc()).limit(100)
+    with engine.connect() as c:
+        return [dict(row, snapshot_at=iso(row['snapshot_at'])) for row in c.execute(query).mappings()]
