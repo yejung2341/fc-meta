@@ -142,7 +142,7 @@ async function showPage() {
         const identity=el('div','identity');
         identity.append(playerPortrait(r, index));
         const title=el('strong','',r.name);
-        title.append(el('small','',r.count.toLocaleString()+'명 선발'));
+        title.append(el('small','','대표 시즌 '+shortSeason(r.season)+' · '+r.count.toLocaleString()+'명 선발'));
         identity.append(title);
         link.append(el('b','num',r.rank),identity,el('strong','',r.rate.toFixed(1)+'%'));
         root.append(link);

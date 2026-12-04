@@ -557,12 +557,13 @@ def popular_players():
         source = leaders.join(variants,and_(leaders.c.pid==variants.c.pid,variants.c.choice==1)).outerjoin(meta,and_(meta.c.kind=='player',meta.c.id==variants.c.spid))
         query = select(leaders.c.pid,leaders.c.owners,variants.c.spid,meta.c.name,totals.c.squads,totals.c.slots,totals.c.latest).select_from(source.join(totals,totals.c.squads>0)).order_by(leaders.c.owners.desc(),leaders.c.pid)
         rows = connection.execute(query).mappings().all()
+        seasons = dict(connection.execute(select(meta.c.id, meta.c.name).where(meta.c.kind=='season')).all())
     result = []
     previous = None
     for i,row in enumerate(rows,1):
         if row.owners != previous:
             rank, previous = i,row.owners
         result.append(dict(rank=rank,pid=row.pid,name=row.name or f'PID {row.pid}',count=row.owners,rate=round(row.owners*100/row.squads,2),
-                           player_image=f'{IMAGE_BASE}/live/externalAssets/common/players/p{row.pid}.png',
-                           player_image_fallback=f'{IMAGE_BASE}/live/externalAssets/common/playersAction/p{row.spid}.png'))
+                           spid=row.spid, season=seasons.get(row.spid//1000000),
+                           player_image=f'{IMAGE_BASE}/live/externalAssets/common/playersAction/p{row.spid}.png', player_image_fallback=None))
     return dict(rows=result,squads=rows[0].squads if rows else 0,slots=rows[0].slots if rows else 0,latest_match=iso(rows[0].latest) if rows else None)
