@@ -444,7 +444,7 @@ def status():
         fresh_ranked=c.execute(select(func.count()).select_from(seeds).where(seeds.c.rank.is_not(None),seeds.c.snapshot_at>=now()-86400)).scalar()
         fresh_ranked_lineups=c.execute(select(func.count()).select_from(lineups.join(seeds,lineups.c.nickname==seeds.c.nickname)).where(seeds.c.rank.is_not(None),seeds.c.snapshot_at>=now()-86400,lineups.c.match_at>=now()-7*86400,lineups.c.fetched_at>=now()-29*86400)).scalar()
         coverage=[]
-        coverage_snapshot, cohort = snapshot_cohort(c, current-86400)
+        coverage_snapshot, cohort = snapshot_cohort(c, current-7*86400)
         for cap in (100,500,1000,3000,10000):
             recent = (cohort.c.rank <= cap, *valid_snapshot_rows(cohort))
             registered_ranks = c.scalar(select(func.count()).select_from(cohort).where(*recent))

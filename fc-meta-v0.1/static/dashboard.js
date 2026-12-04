@@ -76,12 +76,20 @@ async function showPage() {
   const groups = async () => {
     const targets = key === 'home' ? ['homeTeams','homeForms','homeSummary'] : [key === 'teams' ? 'teamsList' : 'formsList'];
     try {
-      const d = await req('/api/meta-summary?'+new URLSearchParams({min_bp:min,max_bp:max}));
+      const d = await req('/api/meta-summary?'+new URLSearchParams({min_bp:min,max_bp:max,snapshot_days:7}));
       if (id !== generation) return;
-      if (key === 'teams') return usageRows('teamsList',d.teams,true,budget);
-      if (key === 'formations') return usageRows('formsList',d.formations,false);
+      const basis = d.snapshot_at ? formatStamp(d.snapshot_at)+' KST · 단일 순위표 '+d.sample.toLocaleString()+'명' : '최근 7일 내 공식 순위표 없음';
+      if (key === 'teams' || key === 'formations') {
+        const teams = key === 'teams';
+        const target = teams ? 'teamsList' : 'formsList';
+        usageRows(target,teams ? d.teams : d.formations,teams,budget);
+        $(target).prepend(el('p','note',basis));
+        return;
+      }
       usageRows('homeTeams',d.teams.slice(0,5),true);
+      $('homeTeams').prepend(el('p','note',basis));
       formationCard(d.formations[0]);
+      $('homeForms').append(el('p','note',basis));
       const summary = $('homeSummary');
       summary.replaceChildren(el('small','',d.snapshot_at ? formatStamp(d.snapshot_at)+' KST' : '기준 시각 없음'));
       const first = d.teams[0], form = d.formations[0];
