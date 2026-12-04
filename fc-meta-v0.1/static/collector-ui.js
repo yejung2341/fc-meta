@@ -9,7 +9,34 @@ function safeImage(url){try{const u=new URL(url);return u.protocol==='https:'&&(
 function renderCoverage(rows){const root=$('coverage');root.replaceChildren();if(!Array.isArray(rows)){root.textContent='서버 버전 확인 필요';return}for(const r of rows){const row=el('div','coverage-line');row.append(el('strong','',r.target.toLocaleString()+'위'));const detail=el('div');detail.append(el('div','coverage-label',`등록 ${r.registered.toLocaleString()} / 경기 확보 ${r.valid.toLocaleString()} / 목표 ${r.target.toLocaleString()}`));const bar=el('div','bar'),fill=el('i');fill.style.width=Math.min(100,r.valid/r.target*100)+'%';bar.append(fill);detail.append(bar);row.append(detail);root.append(row)}}
 function formatStamp(value){return new Date(value).toLocaleString('ko-KR',{timeZone:'Asia/Seoul'})}
 function shortSeason(s){return String(s||'미확인').split(' (')[0]}
-function renderRows(){const root=$('results');root.replaceChildren();root.className='';const term=$('search').value.trim().toLocaleLowerCase();const matches=lastRows.map((r,i)=>({r,i})).filter(({r})=>(r.name+' '+r.season).toLocaleLowerCase().includes(term) && (!$('seasonChoice').value || r.season===$('seasonChoice').value) && (!$('gradeChoice').value || r.grade===Number($('gradeChoice').value)));if(!matches.length){root.className='empty';root.textContent=lastRows.length?'검색 결과가 없습니다.':'조건에 맞는 실제 수집 데이터가 없습니다.';return}matches.forEach(({r,i})=>{const row=el('div','player');row.append(el('div','rank',r.rank??i+1));const identity=el('div','identity');const img=el('img','face');img.alt='';img.loading='lazy';img.referrerPolicy='no-referrer';let fallback=false;img.onerror=()=>{if(!fallback&&safeImage(r.player_image_fallback)){fallback=true;img.src=safeImage(r.player_image_fallback)}else{img.replaceWith(el('div','face face-placeholder','미페'))}};const src=safeImage(r.player_image);if(src){identity.append(img);img.src=src}else{identity.append(el('div','face face-placeholder','미페'))}const a=el('div');const name=el('div','name',r.name);if(r.grade)name.append(el('span','grade-tag','+'+r.grade));a.append(name);const info=el('small');const icon=safeImage(r.season_image);if(icon){const im=el('img','season-img');im.src=icon;im.alt='';im.loading='lazy';im.referrerPolicy='no-referrer';im.onerror=()=>im.remove();info.append(im)}info.append(document.createTextNode(shortSeason(r.season)+' · '+r.count+'회'));a.append(info);if(!r.grade&&Array.isArray(r.modal_grades)&&r.modal_grades.length){const modes=r.modal_grades;const sub=el('small','subgrade','최빈 강화 '+modes.map(g=>'+'+g).join(' / '));if(r.grade_distribution)sub.title=r.grade_distribution.map(x=>'+'+x.grade+': '+x.count+'회').join(', ');a.append(sub)}identity.append(a);row.append(identity);const bar=el('div','bar'),fill=el('i');fill.style.width=r.pick_rate+'%';bar.append(fill);row.append(bar,el('div','pct',r.pick_rate.toFixed(1)+'%'));root.append(row)})}
+// Remember missing action portraits briefly so other views can use the fallback immediately.
+const fallbackUntil = new Map();
+function playerPortrait(row, index) {
+  const primary = safeImage(row.player_image);
+  const fallback = safeImage(row.player_image_fallback);
+  const placeholder = () => el('div', 'face face-placeholder', '미페');
+  const source = primary && !(fallbackUntil.get(primary) > Date.now()) ? primary : fallback;
+  if (!source) return placeholder();
+  const image = el('img', 'face');
+  image.alt = '';
+  image.width = image.height = 56;
+  image.referrerPolicy = 'no-referrer';
+  image.loading = index < 5 ? 'eager' : 'lazy';
+  image.fetchPriority = index < 2 ? 'high' : 'auto';
+  image.decoding = 'async';
+  image.onerror = () => {
+    if (image.src === primary && fallback && fallback !== primary) {
+      if (fallbackUntil.size >= 512) fallbackUntil.delete(fallbackUntil.keys().next().value);
+      fallbackUntil.set(primary, Date.now() + 300000);
+      image.src = fallback;
+    } else {
+      image.replaceWith(placeholder());
+    }
+  };
+  image.src = source;
+  return image;
+}
+function renderRows(){const root=$('results');root.replaceChildren();root.className='';const term=$('search').value.trim().toLocaleLowerCase();const matches=lastRows.map((r,i)=>({r,i})).filter(({r})=>(r.name+' '+r.season).toLocaleLowerCase().includes(term) && (!$('seasonChoice').value || r.season===$('seasonChoice').value) && (!$('gradeChoice').value || r.grade===Number($('gradeChoice').value)));if(!matches.length){root.className='empty';root.textContent=lastRows.length?'검색 결과가 없습니다.':'조건에 맞는 실제 수집 데이터가 없습니다.';return}matches.forEach(({r,i},visibleIndex)=>{const row=el('div','player');row.append(el('div','rank',r.rank??i+1));const identity=el('div','identity');identity.append(playerPortrait(r, visibleIndex));const a=el('div');const name=el('div','name',r.name);if(r.grade)name.append(el('span','grade-tag','+'+r.grade));a.append(name);const info=el('small');const icon=safeImage(r.season_image);if(icon){const im=el('img','season-img');im.src=icon;im.alt='';im.loading='lazy';im.referrerPolicy='no-referrer';im.onerror=()=>im.remove();info.append(im)}info.append(document.createTextNode(shortSeason(r.season)+' · '+r.count+'회'));a.append(info);if(!r.grade&&Array.isArray(r.modal_grades)&&r.modal_grades.length){const modes=r.modal_grades;const sub=el('small','subgrade','최빈 강화 '+modes.map(g=>'+'+g).join(' / '));if(r.grade_distribution)sub.title=r.grade_distribution.map(x=>'+'+x.grade+': '+x.count+'회').join(', ');a.append(sub)}identity.append(a);row.append(identity);const bar=el('div','bar'),fill=el('i');fill.style.width=r.pick_rate+'%';bar.append(fill);row.append(bar,el('div','pct',r.pick_rate.toFixed(1)+'%'));root.append(row)})}
 $('search').oninput=renderRows;
 async function loadRank(){const id=++seq;try{let [min,max]=$('budget').value.split(',');let rank=$('rank').value;const d=await req('/api/rankings?'+new URLSearchParams({team:$('team').value,min_bp:min,max_bp:max,position:selected,by_grade:$('grade').value,max_rank:rank==='10000-ranked'?'10000':rank,ranked_only:rank==='10000-ranked',formation:$('formation').value,snapshot_days:$('snapshot').value}));if(id!==seq)return;$('sample').textContent=`필터 대상 ${d.squads}스쿼드 · 포지션 표본 ${d.position_squads??d.squads}스쿼드 · 출전 슬롯 ${d.slots}개`+(d.warning?' · '+d.warning:'')+(d.snapshot_at?' · 공식 순위 '+formatStamp(d.snapshot_at):d.snapshot_from?' · 구단주 정보 '+formatStamp(d.snapshot_from)+(d.snapshot_to!==d.snapshot_from?' ~ '+formatStamp(d.snapshot_to):''):'');lastRows=d.rows;
 for(const [control,field] of [['seasonChoice','season'],['gradeChoice','grade']]){

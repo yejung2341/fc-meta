@@ -1,5 +1,6 @@
 const pages = [...document.querySelectorAll('article[id^=page-]')];
 let generation = 0;
+let homePlayersRenderedAt = 0;
 function route() {
   const key = location.hash.slice(1);
   return pages.some(page => page.id === 'page-' + key) ? key : 'home';
@@ -88,18 +89,18 @@ async function showPage() {
     } catch (error) { if(id===generation) targets.forEach(target => message(target,error.message)); }
   };
   const players = async () => {
+    if (Date.now() - homePlayersRenderedAt < 60000) return;
     try {
       const d = await req('/api/rankings?position=ALL');
       if (id !== generation) return;
       const root = $('homePlayers');
       root.replaceChildren(el('small','', '시즌 카드별 · 전체 포지션 '+d.slots.toLocaleString()+'슬롯 기준'));
-      for (const r of d.rows.slice(0,5)) {
+      for (const [index,r] of d.rows.slice(0,5).entries()) {
         const link = el('a','entry');
         link.href='#players';
         link.onclick=()=>playerLink('','0,0',r.name);
-        const identity=el('div','identity'), face=el('img','face');
-        const src=safeImage(r.player_image);
-        if(src){face.alt='';face.src=src;face.onerror=()=>{face.onerror=()=>face.remove();const fallback=safeImage(r.player_image_fallback);if(fallback)face.src=fallback;else face.remove()};identity.append(face)}
+        const identity=el('div','identity');
+        identity.append(playerPortrait(r, index));
         const title=el('strong','',r.name), season=el('small','',shortSeason(r.season));
         const icon=safeImage(r.season_image);
         if(icon){const image=el('img','season-img');image.src=icon;image.alt='';image.onerror=()=>image.remove();season.prepend(image)}
@@ -107,6 +108,7 @@ async function showPage() {
         link.append(el('b','num',r.rank),identity,el('strong','',r.pick_rate.toFixed(1)+'%'));
         root.append(link);
       }
+      homePlayersRenderedAt = Date.now();
       if(!d.rows.length) root.append(el('p','note','유효한 선수 표본이 없습니다.'));
     } catch(error){if(id===generation) message('homePlayers',error.message)}
   };
