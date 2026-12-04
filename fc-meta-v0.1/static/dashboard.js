@@ -1,6 +1,16 @@
 const pages = [...document.querySelectorAll('article[id^=page-]')];
 let generation = 0;
 let homePlayersRenderedAt = 0;
+let leadingPlayer = null;
+function updatePlayerInsight() {
+  const root = $('homeSummary');
+  root.querySelector('.player-insight')?.remove();
+  if (!leadingPlayer || !root.querySelector('.insight')) return;
+  const item = el('div','insight player-insight');
+  item.append(el('small','','전체 유효 스쿼드 · 선발 채택률 1위'),
+    el('strong','',leadingPlayer.name+' · '+leadingPlayer.rate.toFixed(1)+'%'));
+  root.append(item);
+}
 function route() {
   const key = location.hash.slice(1);
   return pages.some(page => page.id === 'page-' + key) ? key : 'home';
@@ -23,24 +33,39 @@ function usageRows(target, rows, team, budget = '0,0') {
   rows.forEach((item, index) => {
     if (previous !== item.count) rank = index + 1;
     previous = item.count;
-    const line = el(team ? 'a' : 'div', 'entry');
+    const line = el(team ? 'a' : 'div', team ? 'entry team-entry' : 'entry');
     if (team) {
       line.href = '#players';
       line.onclick = () => playerLink(item.name, budget, '');
     }
     const title = el('div', '', item.name);
     const bar = el('div','bar'), fill = el('i');
-    fill.style.width = item.rate + '%';
+    fill.style.width = (target === 'homeTeams' && rows[0].count ? 100 * item.count / rows[0].count : item.rate) + '%';
     bar.append(fill);
     title.append(bar);
     const rate = el('strong','', item.rate.toFixed(1) + '%');
     rate.append(el('small','',item.count.toLocaleString() + '명'));
-    line.append(el('b','num',rank),title,rate);
+    line.append(el('b','num',rank));
+    if (team) {
+      const badge = el('span','badge');
+      const code = teamBadges[item.name];
+      if (typeof code === 'string') {
+        const image = el('img'); image.alt=''; image.width=image.height=36;
+        image.loading = index<5 ? 'eager' : 'lazy';
+        image.onerror=()=>image.remove();
+        image.src='https://fco.dn.nexoncdn.co.kr/live/externalAssets/common/'+
+          (code[0]==='n'?'countries/largeflags/f_':'crests/light/medium/l')+code.slice(1)+'.png';
+        badge.append(image);
+      }
+      line.append(badge);
+    }
+    line.append(title,rate);
     root.append(line);
   });
   if (!rows.length) root.textContent = '해당 조건의 랭킹 자료가 없습니다.';
 }
-function formationCard(form) {
+function formationCard(forms) {
+  const form=forms[0];
   const root = $('homeForms');
   root.replaceChildren();
   if (!form) { root.textContent = '포메이션 자료가 없습니다.'; return; }
@@ -60,6 +85,7 @@ function formationCard(form) {
   label.append(el('b','',form.name),el('p','',form.rate.toFixed(1)+'% · '+form.count+'명'));
   wrap.append(label);
   root.append(wrap);
+  for(const [i,r] of forms.slice(1,3).entries()) root.append(el('div','runner',(i+2)+'위　'+r.name+'　·　'+r.rate.toFixed(1)+'%'));
 }
 async function showPage() {
   const id = ++generation, key = route();
@@ -87,35 +113,43 @@ async function showPage() {
         return;
       }
       usageRows('homeTeams',d.teams.slice(0,5),true);
-      $('homeTeams').prepend(el('p','note',basis));
-      formationCard(d.formations[0]);
+      $('homeTeams').prepend(el('p','note',basis+' · 막대 길이는 1위 대비'));
+      formationCard(d.formations);
       $('homeForms').append(el('p','note',basis));
       const summary = $('homeSummary');
       summary.replaceChildren(el('small','',d.snapshot_at ? formatStamp(d.snapshot_at)+' KST' : '기준 시각 없음'));
       const first = d.teams[0], form = d.formations[0];
-      summary.append(el('p','summary',first && form ? '공식 순위 표본 '+d.sample.toLocaleString()+'명에서 가장 많이 확인된 팀컬러는 '+first.name+'('+first.rate+'%), 포메이션은 '+form.name+'('+form.rate+'%)입니다.' : '집계할 공식 순위 표본이 없습니다.'));
+      for (const [label,row] of [['선호 팀컬러',first],['선호 포메이션',form]]) {
+        if (!row) continue;
+        const item=el('div','insight');
+        item.append(el('small','',label),el('strong','',row.name+' · '+row.rate.toFixed(1)+'%'));
+        summary.append(item);
+      }
+      updatePlayerInsight();
     } catch (error) { if(id===generation) targets.forEach(target => message(target,error.message)); }
   };
   const players = async () => {
     if (Date.now() - homePlayersRenderedAt < 60000) return;
     try {
-      const d = await req('/api/rankings?position=ALL');
+      const d = await req('/api/popular-players');
       if (id !== generation) return;
       const root = $('homePlayers');
-      root.replaceChildren(el('small','', '시즌 카드별 · 전체 포지션 '+d.slots.toLocaleString()+'슬롯 기준'));
+      root.replaceChildren(el('small','', '모든 시즌 통합 · 최근 7일 유효 구단주 '+d.squads.toLocaleString()+'명 기준'));
       for (const [index,r] of d.rows.slice(0,5).entries()) {
         const link = el('a','entry');
         link.href='#players';
         link.onclick=()=>playerLink('','0,0',r.name);
         const identity=el('div','identity');
         identity.append(playerPortrait(r, index));
-        const title=el('strong','',r.name), season=el('small','',shortSeason(r.season));
-        const icon=safeImage(r.season_image);
-        if(icon){const image=el('img','season-img');image.src=icon;image.alt='';image.onerror=()=>image.remove();season.prepend(image)}
-        title.append(season);identity.append(title);
-        link.append(el('b','num',r.rank),identity,el('strong','',r.pick_rate.toFixed(1)+'%'));
+        const title=el('strong','',r.name);
+        title.append(el('small','',r.count.toLocaleString()+'명 선발'));
+        identity.append(title);
+        link.append(el('b','num',r.rank),identity,el('strong','',r.rate.toFixed(1)+'%'));
         root.append(link);
       }
+      if(d.latest_match) root.append(el('p','note','채택률 · 최근 경기 '+formatStamp(d.latest_match)+' KST · '+d.slots.toLocaleString()+'슬롯'));
+      leadingPlayer = d.rows[0];
+      updatePlayerInsight();
       homePlayersRenderedAt = Date.now();
       if(!d.rows.length) root.append(el('p','note','유효한 선수 표본이 없습니다.'));
     } catch(error){if(id===generation) message('homePlayers',error.message)}

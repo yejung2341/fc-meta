@@ -541,3 +541,28 @@ def snapshots():
     query = query.group_by(fields.snapshot_at).order_by(fields.snapshot_at.desc()).limit(100)
     with engine.connect() as c:
         return [dict(row, snapshot_at=iso(row['snapshot_at'])) for row in c.execute(query).mappings()]
+
+@app.get('/api/popular-players')
+def popular_players():
+    current = now()
+    pid = players.c.spid % 1000000
+    joined = players.join(lineups, players.c.nickname == lineups.c.nickname)
+    with engine.connect() as connection:
+        # One statement keeps the numerator, denominator and representative card
+        # consistent even if a collector commits while the dashboard is loading.
+        cards = select(players.c.nickname, players.c.spid, pid.label('pid'), lineups.c.match_at).select_from(joined).where(*valid_lineup(current)).cte('eligible')
+        totals = select(func.count(cards.c.nickname.distinct()).label('squads'), func.count().label('slots'), func.max(cards.c.match_at).label('latest')).cte('totals')
+        leaders = select(cards.c.pid, func.count(cards.c.nickname.distinct()).label('owners')).group_by(cards.c.pid).order_by(func.count(cards.c.nickname.distinct()).desc(),cards.c.pid).limit(5).cte('leaders')
+        variants = select(cards.c.pid,cards.c.spid,func.row_number().over(partition_by=cards.c.pid,order_by=[func.count().desc(),cards.c.spid]).label('choice')).where(cards.c.pid.in_(select(leaders.c.pid))).group_by(cards.c.pid,cards.c.spid).cte('variants')
+        source = leaders.join(variants,and_(leaders.c.pid==variants.c.pid,variants.c.choice==1)).outerjoin(meta,and_(meta.c.kind=='player',meta.c.id==variants.c.spid))
+        query = select(leaders.c.pid,leaders.c.owners,variants.c.spid,meta.c.name,totals.c.squads,totals.c.slots,totals.c.latest).select_from(source.join(totals,totals.c.squads>0)).order_by(leaders.c.owners.desc(),leaders.c.pid)
+        rows = connection.execute(query).mappings().all()
+    result = []
+    previous = None
+    for i,row in enumerate(rows,1):
+        if row.owners != previous:
+            rank, previous = i,row.owners
+        result.append(dict(rank=rank,pid=row.pid,name=row.name or f'PID {row.pid}',count=row.owners,rate=round(row.owners*100/row.squads,2),
+                           player_image=f'{IMAGE_BASE}/live/externalAssets/common/players/p{row.pid}.png',
+                           player_image_fallback=f'{IMAGE_BASE}/live/externalAssets/common/playersAction/p{row.spid}.png'))
+    return dict(rows=result,squads=rows[0].squads if rows else 0,slots=rows[0].slots if rows else 0,latest_match=iso(rows[0].latest) if rows else None)
