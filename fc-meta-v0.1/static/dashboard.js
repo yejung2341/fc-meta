@@ -64,28 +64,60 @@ function usageRows(target, rows, team, budget = '0,0') {
   });
   if (!rows.length) root.textContent = '해당 조건의 랭킹 자료가 없습니다.';
 }
+// Representative roles, ordered from attack to goal. The ranking source
+// supplies the shape, not a manager's custom coordinates.
+const tacticalRoles = {
+  '4-2-2-2': ['LS RS','LAM RAM','LDM RDM','LB LCB RCB RB','GK'],
+  '4-2-2-1-1': ['ST','CF','LM RM','LDM RDM','LB LCB RCB RB','GK'],
+  '4-2-3-1': ['ST','LAM CAM RAM','LDM RDM','LB LCB RCB RB','GK'],
+  '4-1-4-1': ['ST','LM LCM RCM RM','CDM','LB LCB RCB RB','GK'],
+  '4-3-3': ['LW ST RW','LCM CM RCM','LB LCB RCB RB','GK'],
+  '4-4-2': ['LS RS','LM LCM RCM RM','LB LCB RCB RB','GK']
+};
+function drawTactics(shape) {
+  const roles = tacticalRoles[shape];
+  const pitch = el('div','tactics-pitch');
+  const lines = roles || shape.split('-').reverse().map(Number).concat(1);
+  if (!roles && (!lines.every(n=>Number.isInteger(n) && n>=1 && n<=6) ||
+      lines.reduce((sum,n)=>sum+n,0)!==11)) return null;
+  pitch.setAttribute('role','img');
+  pitch.setAttribute('aria-label', shape+' '+(roles ? '대표 배치: '+roles.join(', ') : '라인별 인원 대형도'));
+  for (const side of ['top','bottom']) {
+    const box = el('span','penalty penalty-'+side);
+    box.append(el('span','goal-area'));
+    pitch.append(box);
+  }
+  pitch.append(el('span','center-ring'));
+  lines.forEach((line,i)=>{
+    const row = el('div','tactics-line');
+    row.style.top=(9+82*i/(lines.length-1))+'%';
+    const labels = roles ? line.split(' ') : Array(line).fill(i===lines.length-1?'GK':'');
+    for(const label of labels) row.append(el('span',label?'role-tag':'shape-dot',label));
+    pitch.append(row);
+  });
+  return pitch;
+}
 function formationCard(forms) {
-  const form=forms[0];
   const root = $('homeForms');
   root.replaceChildren();
-  if (!form) { root.textContent = '포메이션 자료가 없습니다.'; return; }
-  const wrap = el('div','formation');
-  const lines = form.name.trim().split(/\s*-\s*/).map(Number);
-  if (lines.every(n => n > 0) && lines.reduce((a,b) => a+b,0) === 10) {
-    const pitch = el('div','field');
-    pitch.setAttribute('aria-label','포메이션 대형도');
-    for (const count of [...lines.reverse(),1]) {
-      const line = el('div');
-      for(let i=0;i<count;i++) line.append(el('i'));
-      pitch.append(line);
-    }
-    wrap.append(pitch);
+  if (!forms.length) { root.textContent='포메이션 자료가 없습니다.'; return; }
+  const form=forms[0], wrap=el('div','tactics-layout');
+  const board=drawTactics(form.name);
+  if(board) {
+    const figure=el('figure','tactics-figure');
+    figure.append(board,el('figcaption','',tacticalRoles[form.name]?'대표 포지션 배치':'라인별 인원 배치'));
+    wrap.append(figure);
   }
-  const label = el('div');
-  label.append(el('b','',form.name),el('p','',form.rate.toFixed(1)+'% · '+form.count+'명'));
-  wrap.append(label);
-  root.append(wrap);
-  for(const [i,r] of forms.slice(1,3).entries()) root.append(el('div','runner',(i+2)+'위　'+r.name+'　·　'+r.rate.toFixed(1)+'%'));
+  const stats=el('div','tactics-stats');
+  stats.append(el('strong','shape-name',form.name),el('small','','사용률'),
+    el('b','shape-rate',form.rate.toFixed(1)+'%'),el('span','shape-count',form.count.toLocaleString()+'명 사용'));
+  wrap.append(stats);root.append(wrap);
+  for(const [i,r] of forms.slice(1,3).entries()) {
+    const line=el('div','shape-runner');
+    const rank=r.count===form.count?1:i===1 && r.count===forms[1].count?2:i+2;
+    line.append(el('small','',rank+'위'),el('strong','',r.name),el('span','',r.rate.toFixed(1)+'%'));
+    root.append(line);
+  }
 }
 async function showPage() {
   const id = ++generation, key = route();
