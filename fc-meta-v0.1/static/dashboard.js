@@ -1,16 +1,6 @@
 const pages = [...document.querySelectorAll('article[id^=page-]')];
 let generation = 0;
 let homePlayersRenderedAt = 0;
-let leadingPlayer = null;
-function updatePlayerInsight() {
-  const root = $('homeSummary');
-  root.querySelector('.player-insight')?.remove();
-  if (!leadingPlayer) return;
-  const item = el('div','insight player-insight');
-  item.append(el('small','','전체 유효 스쿼드 · 선발 채택률 1위'),
-    el('strong','',leadingPlayer.name+' · '+leadingPlayer.rate.toFixed(1)+'%'));
-  root.append(item);
-}
 function route() {
   const key = location.hash.slice(1);
   return pages.some(page => page.id === 'page-' + key) ? key : 'home';
@@ -111,12 +101,19 @@ function formationCard(forms) {
   const stats=el('div','tactics-stats');
   stats.append(el('strong','shape-name',form.name),el('small','','사용률'),
     el('b','shape-rate',form.rate.toFixed(1)+'%'),el('span','shape-count',form.count.toLocaleString()+'명 사용'));
-  wrap.append(stats);root.append(wrap);
+  wrap.append(stats);
+  const breakdown = el('div','shape-breakdown');
   for(const [i,r] of forms.slice(1,3).entries()) {
     const line=el('div','shape-runner');
     const rank=r.count===form.count?1:i===1 && r.count===forms[1].count?2:i+2;
     line.append(el('small','',rank+'위'),el('strong','',r.name),el('span','',r.rate.toFixed(1)+'%'));
-    root.append(line);
+    breakdown.append(line);
+  }
+  if (breakdown.childElementCount) {
+    breakdown.prepend(el('h3','','다른 인기 포메이션'));
+    root.append(wrap,breakdown);
+  } else {
+    root.append(wrap);
   }
 }
 async function showPage() {
@@ -132,7 +129,7 @@ async function showPage() {
   const budget = key === 'teams' ? $('teamBudget').value : '0,0';
   const [min,max] = budget.split(',');
   const groups = async () => {
-    const targets = key === 'home' ? ['homeTeams','homeForms','homeSummary'] : [key === 'teams' ? 'teamsList' : 'formsList'];
+    const targets = key === 'home' ? ['homeTeams','homeForms'] : [key === 'teams' ? 'teamsList' : 'formsList'];
     try {
       const d = await req('/api/meta-summary?'+new URLSearchParams({min_bp:min,max_bp:max,snapshot_days:7,include_older:true}));
       const officialBasis = d.snapshot_at
@@ -140,12 +137,10 @@ async function showPage() {
         : '등록된 공식 순위표 없음';
       let forms = d.formations;
       let formationBasis = officialBasis;
-      let matchBased = false;
       if (key !== 'teams' && (!d.snapshot_at || d.historical)) {
         const current = await req('/api/match-formations').catch(()=>null);
         if (current?.formations.length) {
           forms = current.formations;
-          matchBased = true;
           formationBasis = '최근 7일 경기 · 선발 포지션 추정 · '+current.sample.toLocaleString()+'명 중 미분류 '+current.unclassified.toLocaleString()+'명 · 마지막 경기 '+formatStamp(current.latest_match)+' KST';
         }
       }
@@ -158,21 +153,9 @@ async function showPage() {
         return;
       }
       usageRows('homeTeams',d.teams.slice(0,5),true,'0,0',!d.historical);
-      $('homeTeams').prepend(el('p','note',officialBasis+' · 막대 길이는 1위 대비'));
+      $('homeTeams').append(el('p','home-source',officialBasis+' · 막대는 1위 대비'));
       formationCard(forms);
-      $('homeForms').append(el('p','note',formationBasis));
-      const summary = $('homeSummary');
-      summary.replaceChildren();
-      const first = d.teams[0], form = forms[0];
-      const teamLabel = d.historical?'지난 순위표 팀컬러 1위':'선호 팀컬러';
-      const formLabel = matchBased?'최근 경기 포메이션 추정':d.historical?'지난 순위표 포메이션 1위':'선호 포메이션';
-      for (const [label,row] of [[teamLabel,first],[formLabel,form]]) {
-        if (!row) continue;
-        const item=el('div','insight');
-        item.append(el('small','',label),el('strong','',row.name+' · '+row.rate.toFixed(1)+'%'));
-        summary.append(item);
-      }
-      updatePlayerInsight();
+      $('homeForms').append(el('p','home-source',formationBasis));
     } catch (error) { if(id===generation) targets.forEach(target => message(target,error.message)); }
   };
   const players = async () => {
@@ -181,7 +164,7 @@ async function showPage() {
       const d = await req('/api/popular-players');
       if (id !== generation) return;
       const root = $('homePlayers');
-      root.replaceChildren(el('small','', '모든 시즌 통합 · 최근 7일 유효 구단주 '+d.squads.toLocaleString()+'명 기준'));
+      root.replaceChildren();
       for (const [index,r] of d.rows.slice(0,5).entries()) {
         const link = el('a','entry');
         link.href='#players';
@@ -189,14 +172,16 @@ async function showPage() {
         const identity=el('div','identity');
         identity.append(playerPortrait(r, index));
         const title=el('strong','',r.name);
-        title.append(el('small','','대표 시즌 '+shortSeason(r.season)+' · '+r.count.toLocaleString()+'명 선발'));
+        title.append(el('small','',shortSeason(r.season)+' · '+r.count.toLocaleString()+'명 선발'));
         identity.append(title);
         link.append(el('b','num',r.rank),identity,el('strong','',r.rate.toFixed(1)+'%'));
         root.append(link);
       }
-      if(d.latest_match) root.append(el('p','note','채택률 · 최근 경기 '+formatStamp(d.latest_match)+' KST · '+d.slots.toLocaleString()+'슬롯'));
-      leadingPlayer = d.rows[0];
-      updatePlayerInsight();
+      if (d.rows.length) {
+        const basis = '모든 시즌 통합 · 최근 7일 '+d.squads.toLocaleString()+'명';
+        const latest = d.latest_match ? ' · 마지막 경기 '+formatStamp(d.latest_match)+' KST' : '';
+        root.append(el('p','home-source',basis+latest));
+      }
       homePlayersRenderedAt = Date.now();
       if(!d.rows.length) root.append(el('p','note','유효한 선수 표본이 없습니다.'));
     } catch(error){if(id===generation) message('homePlayers',error.message)}
