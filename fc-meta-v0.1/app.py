@@ -1,5 +1,6 @@
 import os, csv, io, time, threading, secrets, re, plistlib
 from urllib.parse import urlparse, parse_qs
+from hashlib import sha256
 from bs4 import BeautifulSoup
 from datetime import datetime, timezone, timedelta
 from contextlib import asynccontextmanager
@@ -9,7 +10,7 @@ from logging import getLogger
 from pathlib import Path
 import requests
 from fastapi import FastAPI, HTTPException, Header, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import create_engine, MetaData, Table, Column, String, Integer, BigInteger, Text, select, delete, update, insert, func, or_, and_, exists
@@ -313,8 +314,21 @@ async def lifespan(app):
 
 app=FastAPI(title='FC META',lifespan=lifespan,docs_url=None,redoc_url=None,openapi_url=None)
 app.mount('/static',StaticFiles(directory=ROOT/'static'),name='static')
+@lru_cache(maxsize=1)
+def dashboard_html():
+    html = (ROOT / 'static' / 'index.html').read_text(encoding='utf-8')
+
+    def versioned_asset(match):
+        path = match.group()
+        content = (ROOT / path.lstrip('/')).read_bytes()
+        return f'{path}?v={sha256(content).hexdigest()[:16]}'
+
+    return re.sub(r'/static/[a-zA-Z0-9_.-]+\.(?:css|js)(?=")', versioned_asset, html)
+
+
 @app.get('/')
-def home(): return FileResponse(ROOT/'static'/'index.html',headers={'Cache-Control':'no-cache'})
+def home():
+    return HTMLResponse(dashboard_html(), headers={'Cache-Control': 'no-cache'})
 @app.get('/health')
 def health(): return {'ok':True}
 
