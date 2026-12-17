@@ -477,7 +477,10 @@ def aggregate(rows,positions,selected,by_grade):
         total+=1; counts[(r['spid'],r['grade'] if by_grade else None)]+=1
     return counts,total
 @app.get('/api/rankings')
-def rankings(team:str='',min_bp:int=0,max_bp:int=0,position:str='ST',by_grade:bool=False,max_rank:int=10000,formation:str='',snapshot_days:int=1,ranked_only:bool=False):
+def rankings(team:str='',min_bp:int=0,max_bp:int=0,position:str='ST',by_grade:bool=False,max_rank:int=10000,formation:str='',snapshot_days:int=1,ranked_only:bool=False,season_id:int|None=None,search:str='',upgrade:int|None=None):
+    if ((season_id is not None and not 0 <= season_id <= 2147) or len(search) > 100
+        or (upgrade is not None and (not by_grade or not 1 <= upgrade <= 99))):
+        raise HTTPException(400,'선수 검색 필터 오류')
     if min_bp<0 or max_bp<0 or (max_bp and min_bp>=max_bp) or not 1<=max_rank<=10000 or position not in {*GROUPS,'ALL'} or snapshot_days not in (1,7): raise HTTPException(400,'필터 오류')
     current = now()
     official = ranked_only or max_rank < 10000
@@ -506,13 +509,38 @@ def rankings(team:str='',min_bp:int=0,max_bp:int=0,position:str='ST',by_grade:bo
         if position!='ALL' and positions.get(r['pos']) not in GROUPS[position]: continue
         position_squads.add(r['nickname'])
         grade_counts.setdefault(r['spid'],Counter())[r['grade']]+=1
-    last_count=None; rank=0
-    for i,((spid,grade),n) in enumerate(sorted(counts.items(),key=lambda item:(-item[1],item[0][0],item[0][1] or 0))[:100],1):
-        if n!=last_count: rank=i; last_count=n
+    season_counts = Counter()
+    for (spid, _), count in counts.items():
+        season_counts[spid//1000000] += count
+    available_seasons = [
+        dict(id=sid, name=seasons.get(sid, {}).get('name', str(sid)),
+             image=seasons.get(sid, {}).get('image'))
+        for sid, _ in sorted(season_counts.items(), key=lambda item: (-item[1], item[0]))
+    ]
+
+    # Search before limiting rows so lower-ranked players remain discoverable.
+    # The share denominator is the cohort's position slots, even when rows are filtered.
+    keyword = search.strip().casefold()
+    ordered = sorted(counts.items(),key=lambda item:(-item[1],item[0][0],item[0][1] or 0))
+    last_count = None
+    rank = 0
+    for i, ((spid, grade), n) in enumerate(ordered, 1):
+        if n != last_count:
+            rank, last_count = i, n
+        sid = spid//1000000
+        season_name = seasons.get(sid, {}).get('name', '미확인')
+        name = names.get(spid, f'SPID {spid}')
+        if (season_id is not None and sid != season_id) or (upgrade is not None and grade != upgrade):
+            continue
+        if keyword and keyword not in f'{name} {season_name}'.casefold():
+            continue
         season=seasons.get(spid//1000000,{})
         gc=grade_counts[spid]; highest=max(gc.values()); modes=sorted(g for g,v in gc.items() if v==highest)
-        out.append(dict(rank=rank,spid=spid,name=names.get(spid,f'SPID {spid}'),season=season.get('name','미확인'),season_image=season.get('image'),player_image=f'{IMAGE_BASE}/live/externalAssets/common/playersAction/p{spid}.png',player_image_fallback=f'{IMAGE_BASE}/live/externalAssets/common/players/p{spid%1000000}.png',grade=grade,modal_grades=modes,grade_distribution=[dict(grade=g,count=v) for g,v in sorted(gc.items())],count=n,pick_rate=round(n/total*100,2)))
+        out.append(dict(rank=rank,spid=spid,name=name,season_id=sid,season=season_name,season_image=season.get('image'),player_image=f'{IMAGE_BASE}/live/externalAssets/common/playersAction/p{spid}.png',player_image_fallback=f'{IMAGE_BASE}/live/externalAssets/common/players/p{spid%1000000}.png',grade=grade,modal_grades=modes,grade_distribution=[dict(grade=g,count=v) for g,v in sorted(gc.items())],count=n,pick_rate=round(n/total*100,2)))
+        if len(out) == 100:
+            break
     return dict(squads=len({r['nickname'] for r in rows}), slots=total, rows=out,
+                seasons=available_seasons, upgrades=sorted({grade for _, grade in counts if grade is not None}),
                 position_squads=len(position_squads), snapshot_at=iso(stamp),
                 snapshot_from=iso(min((r['snapshot_at'] for r in rows), default=None)),
                 snapshot_to=iso(max((r['snapshot_at'] for r in rows), default=None)),

@@ -13,8 +13,9 @@ function playerLink(team, budget, player) {
   $('formation').value = '';
   $('rank').value = '10000';
   $('grade').value = 'false';
-  selected = 'ALL';
-  document.querySelectorAll('.pos').forEach(button => button.classList.toggle('active', button.textContent === '전체'));
+  $('gradeChoice').value = '';
+  selectedSeason = '';
+  selectPosition('ALL');
 }
 function usageRows(target, rows, team, budget = '0,0', links = true) {
   const root = $(target);
