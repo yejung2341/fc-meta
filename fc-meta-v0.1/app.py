@@ -506,7 +506,7 @@ def rankings(team:str='',min_bp:int=0,max_bp:int=0,position:str='ST',by_grade:bo
 
 
 @app.get('/api/meta-summary')
-def meta_summary(min_bp:int=0,max_bp:int=0,max_rank:int=10000,snapshot_days:int=1,snapshot_at:str=''):
+def meta_summary(min_bp:int=0,max_bp:int=0,max_rank:int=10000,snapshot_days:int=1,snapshot_at:str='',include_older:bool=False):
     if min_bp<0 or max_bp<0 or (max_bp and min_bp>=max_bp) or not 1<=max_rank<=10000 or snapshot_days not in (1,7): raise HTTPException(400,'필터 오류')
     current = now()
     requested = None
@@ -515,7 +515,10 @@ def meta_summary(min_bp:int=0,max_bp:int=0,max_rank:int=10000,snapshot_days:int=
         except (ValueError, OverflowError) as e: raise HTTPException(400, '랭킹 기준 시각 오류') from e
         if not current-29*86400 <= requested <= current+300: raise HTTPException(400, '랭킹 기준 시각 범위 오류')
     with engine.connect() as c:
-        latest, cohort = snapshot_cohort(c, current-snapshot_days*86400, requested)
+        cutoff = current-snapshot_days*86400
+        latest, cohort = snapshot_cohort(c, cutoff, requested)
+        if latest is None and include_older:
+            latest, cohort = snapshot_cohort(c, current-29*86400)
         candidates = c.execute(select(cohort).where(cohort.c.rank <= max_rank)).mappings().all()
     rows = [r for r in candidates if r['rank_count'] == 1 and r['nickname_count'] == 1]
     found = {r['rank'] for r in rows}
@@ -530,7 +533,7 @@ def meta_summary(min_bp:int=0,max_bp:int=0,max_rank:int=10000,snapshot_days:int=
     def grouped(key):
         counts=Counter(r[key] or '미확인' for r in rows)
         return [dict(name=k,count=v,rate=round(100*v/len(rows),2)) for k,v in sorted(counts.items(),key=lambda x:(-x[1],x[0]))]
-    return dict(sample=len(rows), snapshot_at=iso(latest), teams=grouped('team'), formations=grouped('formation'),
+    return dict(sample=len(rows), snapshot_at=iso(latest), historical=bool(latest and latest<cutoff), teams=grouped('team'), formations=grouped('formation'),
                 ambiguous_ranks=len({r['rank'] for r in candidates if r['rank_count'] > 1 or r['nickname_count'] > 1}),
                 missing_rank_ranges=missing_ranges)
 
@@ -567,3 +570,47 @@ def popular_players():
                            spid=row.spid, season=seasons.get(row.spid//1000000),
                            player_image=f'{IMAGE_BASE}/live/externalAssets/common/playersAction/p{row.spid}.png', player_image_fallback=None))
     return dict(rows=result,squads=rows[0].squads if rows else 0,slots=rows[0].slots if rows else 0,latest_match=iso(rows[0].latest) if rows else None)
+
+# Classify only known starting-position layouts. Custom or ambiguous
+# placements stay unclassified because these records contain no coordinates.
+BACK_FOUR = 'GK LB LCB RCB RB '
+FORMATION_LAYOUTS = {
+    frozenset((BACK_FOUR + roles).split()): formation
+    for formation, roles in (
+        ('4-2-2-2', 'LDM RDM LAM RAM LS RS'),
+        ('4-2-2-2', 'LDM RDM LM RM LS RS'),
+        ('4-2-2-1-1', 'LDM RDM LM RM CF ST'),
+        ('4-2-3-1', 'LDM RDM LAM CAM RAM ST'),
+        ('4-2-3-1', 'LDM RDM LM CAM RM ST'),
+        ('4-1-4-1', 'CDM LM LCM RCM RM ST'),
+        ('4-3-3', 'LCM CM RCM LW ST RW'),
+        ('4-4-2', 'LM LCM RCM RM LS RS'),
+        ('4-1-2-3', 'CDM LCM RCM LW ST RW'),
+        ('4-2-1-3', 'LDM RDM CAM LW ST RW'),
+        ('4-1-2-1-2', 'CDM LM RM CAM LS RS'),
+        ('4-4-1-1', 'LM LCM RCM RM CF ST'),
+    )
+}
+
+
+@app.get('/api/match-formations')
+def match_formations():
+    current = now()
+    positions = meta.alias('position_metadata')
+    query = select(players.c.nickname, positions.c.name, lineups.c.match_at).select_from(
+        players.join(lineups, players.c.nickname == lineups.c.nickname).outerjoin(
+            positions, and_(positions.c.kind == 'position', positions.c.id == players.c.pos)
+        )
+    ).where(*valid_lineup(current))
+    observed = {}
+    latest_match = None
+    with engine.connect() as connection:
+        for nickname, position, match_at in connection.execute(query):
+            observed.setdefault(nickname, set()).add(position)
+            latest_match = max(latest_match or match_at, match_at)
+    counts = Counter(FORMATION_LAYOUTS.get(frozenset(roles)) for roles in observed.values())
+    unknown = counts.pop(None, 0)
+    sample = len(observed)
+    rows = [dict(name=name, count=count, rate=round(count*100/sample, 2))
+            for name, count in sorted(counts.items(), key=lambda item: (-item[1], item[0]))]
+    return dict(formations=rows, sample=sample, unclassified=unknown, latest_match=iso(latest_match))

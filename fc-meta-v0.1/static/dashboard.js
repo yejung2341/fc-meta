@@ -5,7 +5,7 @@ let leadingPlayer = null;
 function updatePlayerInsight() {
   const root = $('homeSummary');
   root.querySelector('.player-insight')?.remove();
-  if (!leadingPlayer || !root.querySelector('.insight')) return;
+  if (!leadingPlayer) return;
   const item = el('div','insight player-insight');
   item.append(el('small','','전체 유효 스쿼드 · 선발 채택률 1위'),
     el('strong','',leadingPlayer.name+' · '+leadingPlayer.rate.toFixed(1)+'%'));
@@ -26,15 +26,15 @@ function playerLink(team, budget, player) {
   selected = 'ALL';
   document.querySelectorAll('.pos').forEach(button => button.classList.toggle('active', button.textContent === '전체'));
 }
-function usageRows(target, rows, team, budget = '0,0') {
+function usageRows(target, rows, team, budget = '0,0', links = true) {
   const root = $(target);
   root.replaceChildren();
   let previous, rank;
   rows.forEach((item, index) => {
     if (previous !== item.count) rank = index + 1;
     previous = item.count;
-    const line = el(team ? 'a' : 'div', team ? 'entry team-entry' : 'entry');
-    if (team) {
+    const line = el(team && links ? 'a' : 'div', team ? 'entry team-entry' : 'entry');
+    if (team && links) {
       line.href = '#players';
       line.onclick = () => playerLink(item.name, budget, '');
     }
@@ -134,24 +134,39 @@ async function showPage() {
   const groups = async () => {
     const targets = key === 'home' ? ['homeTeams','homeForms','homeSummary'] : [key === 'teams' ? 'teamsList' : 'formsList'];
     try {
-      const d = await req('/api/meta-summary?'+new URLSearchParams({min_bp:min,max_bp:max,snapshot_days:7}));
+      const d = await req('/api/meta-summary?'+new URLSearchParams({min_bp:min,max_bp:max,snapshot_days:7,include_older:true}));
+      const officialBasis = d.snapshot_at
+        ? (d.historical?'지난 공식 순위표 · ':'공식 순위표 · ')+formatStamp(d.snapshot_at)+' KST · '+d.sample.toLocaleString()+'명'
+        : '등록된 공식 순위표 없음';
+      let forms = d.formations;
+      let formationBasis = officialBasis;
+      let matchBased = false;
+      if (key !== 'teams' && (!d.snapshot_at || d.historical)) {
+        const current = await req('/api/match-formations').catch(()=>null);
+        if (current?.formations.length) {
+          forms = current.formations;
+          matchBased = true;
+          formationBasis = '최근 7일 경기 · 선발 포지션 추정 · '+current.sample.toLocaleString()+'명 중 미분류 '+current.unclassified.toLocaleString()+'명 · 마지막 경기 '+formatStamp(current.latest_match)+' KST';
+        }
+      }
       if (id !== generation) return;
-      const basis = d.snapshot_at ? formatStamp(d.snapshot_at)+' KST · 단일 순위표 '+d.sample.toLocaleString()+'명' : '최근 7일 내 공식 순위표 없음';
       if (key === 'teams' || key === 'formations') {
         const teams = key === 'teams';
         const target = teams ? 'teamsList' : 'formsList';
-        usageRows(target,teams ? d.teams : d.formations,teams,budget);
-        $(target).prepend(el('p','note',basis));
+        usageRows(target,teams ? d.teams : forms,teams,budget,!d.historical);
+        $(target).prepend(el('p','note',teams?officialBasis:formationBasis));
         return;
       }
-      usageRows('homeTeams',d.teams.slice(0,5),true);
-      $('homeTeams').prepend(el('p','note',basis+' · 막대 길이는 1위 대비'));
-      formationCard(d.formations);
-      $('homeForms').append(el('p','note',basis));
+      usageRows('homeTeams',d.teams.slice(0,5),true,'0,0',!d.historical);
+      $('homeTeams').prepend(el('p','note',officialBasis+' · 막대 길이는 1위 대비'));
+      formationCard(forms);
+      $('homeForms').append(el('p','note',formationBasis));
       const summary = $('homeSummary');
-      summary.replaceChildren(el('small','',d.snapshot_at ? formatStamp(d.snapshot_at)+' KST' : '기준 시각 없음'));
-      const first = d.teams[0], form = d.formations[0];
-      for (const [label,row] of [['선호 팀컬러',first],['선호 포메이션',form]]) {
+      summary.replaceChildren();
+      const first = d.teams[0], form = forms[0];
+      const teamLabel = d.historical?'지난 순위표 팀컬러 1위':'선호 팀컬러';
+      const formLabel = matchBased?'최근 경기 포메이션 추정':d.historical?'지난 순위표 포메이션 1위':'선호 포메이션';
+      for (const [label,row] of [[teamLabel,first],[formLabel,form]]) {
         if (!row) continue;
         const item=el('div','insight');
         item.append(el('small','',label),el('strong','',row.name+' · '+row.rate.toFixed(1)+'%'));
@@ -193,3 +208,7 @@ $('teamBudget').onchange=showPage;
 showPage();
 loadStatus();
 setInterval(()=>{if(!document.hidden && ['data','admin'].includes(route())) loadStatus()},15000);
+
+setInterval(()=>{
+  if(!document.hidden && ['home','teams','formations'].includes(route())) showPage();
+},300000);
